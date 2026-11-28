@@ -23,38 +23,62 @@ def _esc(s: str) -> str:
     return html.escape(str(s), quote=False)
 
 
+def _tree(rows: list) -> str:
+    rows = [r for r in rows if r]
+    return "\n".join(("└ " if i == len(rows) - 1 else "├ ") + r for i, r in enumerate(rows))
+
+
 def day_report(db, d: date, title: str = None, all_time: bool = True) -> str:
     s = db.stats(*day_bounds(d))
-    lines = [f"📊 <b>{_esc(title or d.strftime('%A, %d %b %Y'))}</b>", "", f"📰 Posted: <b>{s['posted']}</b>"]
+    head = f"❖ <b>Anime News Bot</b>  ·  <i>{_esc(title or 'Report')}</i>"
+    date_line = f"🗓 <b>{_esc(d.strftime('%A, %d %b %Y'))}</b>"
+    if not s["posted"]:
+        body = "<blockquote>No posts yet.</blockquote>"
+    else:
+        news = s["posted"] - s["media"] - s.get("ratings", 0) - s.get("netflix", 0)
+        body = "<blockquote>" + f"<b>{s['posted']:,}</b> posts\n" + _tree([
+            f"🎬 Trailers · <b>{s['media']}</b> ({s['with_video']} with video)" if s["media"] else "",
+            f"⭐ IMDb ratings · <b>{s['ratings']}</b>" if s.get("ratings") else "",
+            f"📺 Netflix chart · <b>{s['netflix']}</b>" if s.get("netflix") else "",
+            f"🗞 News · <b>{news}</b>" if news else "",
+        ]) + "</blockquote>"
+    parts = [head, date_line, body]
     if s["posted"]:
-        lines.append(f"   🎬 Trailers / teasers / PVs: {s['media']} ({s['with_video']} with video)")
-        if s.get("ratings"):
-            lines.append(f"   ⭐ IMDb episode ratings: {s['ratings']}")
-        if s.get("netflix"):
-            lines.append(f"   📺 Netflix Top 10 chart: {s['netflix']}")
-        lines.append(f"   🗞 Other news: {s['posted'] - s['media'] - s.get('ratings', 0) - s.get('netflix', 0)}")
-        lines += ["", "<b>By source</b>"]
-        lines += [f"   • {_esc(src)} — {n}" for src, n in s["by_source"]]
+        src = "\n".join(f"{_esc(name)} · <b>{n}</b>" for name, n in s["by_source"])
+        parts.append("<b>📡 By source</b>\n" + f"<blockquote{' expandable' if len(s['by_source']) > 5 else ''}>{src}"
+                                               "</blockquote>")
+    extra = []
     if s["duplicates"]:
-        lines += ["", f"♻️ Duplicates skipped (same story from another outlet): {s['duplicates']}"]
+        extra.append(f"♻️ {s['duplicates']} duplicate{'s' if s['duplicates'] != 1 else ''} merged")
     if s["skipped"]:
-        lines += ["", f"⚠️ Skipped after repeated errors: {s['skipped']}"]
+        extra.append(f"⚠️ {s['skipped']} skipped after errors")
+    if extra:
+        parts.append("  ·  ".join(extra))
     if all_time:
-        lines += ["", f"All-time posts: {db.total_posted()}"]
-    return "\n".join(lines)
+        parts.append(f"<i>All-time: {db.total_posted():,} posts</i>")
+    return "\n\n".join(parts)
 
 
 def week_report(db, today: date) -> str:
-    lines = ["📊 <b>Last 7 days</b>", ""]
-    total = media = 0
+    days, total, media = [], 0, 0
     for i in range(6, -1, -1):
         d = today - timedelta(days=i)
         s = db.stats(*day_bounds(d))
+        days.append((d, s["posted"], s["media"]))
         total += s["posted"]
         media += s["media"]
-        lines.append(f"   {d.strftime('%a %d %b')} — {s['posted']}" + (f"  (🎬 {s['media']})" if s["media"] else ""))
-    lines += ["", f"Total: <b>{total}</b> posts, {media} trailers/teasers/PVs", f"All-time posts: {db.total_posted()}"]
-    return "\n".join(lines)
+    top = max((n for _, n, _ in days), default=0) or 1
+    rows = []
+    for d, n, m in days:
+        filled = round(8 * n / top)
+        bar = "▰" * filled + "▱" * (8 - filled)
+        rows.append(f"<code>{d.strftime('%a %d')}</code> {bar} <b>{n}</b>" + (f"  🎬{m}" if m else ""))
+    return "\n\n".join([
+        "❖ <b>Anime News Bot</b>  ·  <i>Last 7 days</i>",
+        "<blockquote>" + "\n".join(rows) + "</blockquote>",
+        f"<b>{total:,}</b> posts this week  ·  🎬 {media} trailers  ·  ⌀ {total / 7:.1f}/day",
+        f"<i>All-time: {db.total_posted():,} posts</i>",
+    ])
 
 
 def seconds_until(hhmm: str, now: datetime) -> float:
@@ -73,7 +97,7 @@ async def daily_stats_loop(app, db):
         await asyncio.sleep(seconds_until(STATS_TIME, datetime.now(TZ)))
         try:
             today = datetime.now(TZ).date()
-            text = day_report(db, today, title=f"Daily report — {today.strftime('%d %b %Y')}")
+            text = day_report(db, today, title="Daily report")
             for chat in recipients:
                 try:
                     await app.send_message(chat, text, parse_mode=ParseMode.HTML)

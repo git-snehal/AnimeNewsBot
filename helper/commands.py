@@ -1,4 +1,5 @@
-"""The slash-command menu, hardcoded.  Everyone sees PUBLIC_COMMANDS; admins see ADMIN_COMMANDS."""
+"""The slash-command menu, hardcoded. Everyone sees PUBLIC_COMMANDS; admins see every section below.
+Each entry: (command, text in the "/" menu, text in /help, usage example or "")."""
 import logging
 
 from pyrogram.types import BotCommand, BotCommandScopeChat
@@ -8,31 +9,39 @@ from config import ADMIN_IDS, CONTROL_GROUP_ID
 log = logging.getLogger(__name__)
 
 PUBLIC_COMMANDS = [
-    BotCommand("start", "Show what this bot does"),
-    BotCommand("help", "List the available commands"),
-    BotCommand("ping", "Check that the bot is alive"),
+    BotCommand("start", "🏠 Home"),
+    BotCommand("help", "📖 All commands"),
+    BotCommand("ping", "🏓 Is the bot online?"),
 ]
 
-ADMIN_COMMANDS = PUBLIC_COMMANDS + [
-    BotCommand("stats", "Posts today (or: yesterday, week)"),
-    BotCommand("status", "Bot health, feeds and next check"),
-    BotCommand("fetchnow", "Check the feeds right now"),
-    BotCommand("feeds", "Test every RSS feed and show which ones work"),
-    BotCommand("updateytdlp", "Update yt-dlp + YouTube solver, then restart (YouTube changes weekly)"),
-    BotCommand("ytprobe", "Find a working YouTube download setup: /ytprobe [link]"),
-    BotCommand("testtrailer", "Test trailer lookup: /testtrailer [link] [send]"),
-    BotCommand("logs", "Log file: /logs [trailers|errors] [6h]"),
-    BotCommand("netflixtest", "Preview this week's Netflix Top 10 anime post here"),
-    BotCommand("imdbtest", "Check IMDb ratings and preview a rating post here"),
-    BotCommand("pause", "Pause posting"),
-    BotCommand("resume", "Resume posting"),
-    BotCommand("setcookies", "Reply to a cookies.txt file to update yt-dlp cookies"),
+ADMIN_SECTIONS = [
+    ("📊 Overview", [
+        ("status", "🩺 Health, feeds and features", "health, feeds and features", ""),
+        ("stats", "📊 Posts today · yesterday · week", "posts today", "/stats yesterday · /stats week"),
+    ]),
+    ("📡 Posting", [
+        ("fetchnow", "🔄 Check the feeds right now", "check the feeds right now", ""),
+        ("feeds", "📡 Test every feed", "test every feed: which work, which are blocked", ""),
+        ("pause", "⏸ Pause posting", "pause posting (nothing is skipped)", ""),
+        ("resume", "▶️ Resume posting", "resume posting", ""),
+    ]),
+    ("🎬 Trailers & YouTube", [
+        ("testtrailer", "🎬 Test the trailer lookup", "test the trailer lookup", "/testtrailer [link] [send]"),
+        ("ytprobe", "🧪 Find a working YouTube setup", "find a working YouTube setup", "/ytprobe [YouTube link]"),
+        ("updateytdlp", "⬆️ Update yt-dlp and restart", "update yt-dlp + its solver, restart if needed",
+         "/updateytdlp stable"),
+        ("setcookies", "🍪 Update YouTube cookies", "reply to a cookies.txt file with this", ""),
+    ]),
+    ("✨ Netflix & IMDb", [
+        ("netflixtest", "📺 Preview the Netflix chart", "preview this week's Netflix chart (sent to you)", ""),
+        ("imdbtest", "⭐ Preview an IMDb rating post", "check IMDb matching, preview a rating card", ""),
+    ]),
+    ("🛠 Logs", [
+        ("logs", "📄 Log file as .txt", "the log as a .txt file", "/logs trailers · /logs errors · /logs 6h"),
+    ]),
 ]
 
-
-def help_text(is_admin: bool) -> str:
-    cmds = ADMIN_COMMANDS if is_admin else PUBLIC_COMMANDS
-    return "\n".join(f"/{c.command} — {c.description}" for c in cmds)
+ADMIN_COMMANDS = PUBLIC_COMMANDS + [BotCommand(cmd, menu) for _, cmds in ADMIN_SECTIONS for cmd, menu, _, _ in cmds]
 
 
 async def set_admin_menu(app, chat_id: int) -> bool:
