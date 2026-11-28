@@ -1,5 +1,7 @@
 <div align="center">
-<img src="https://github.com/git-snehal/git-snehal/blob/main/assets/News.gif" width="100%" alt="Anime News Bot Demo" />
+<img src="https://github.com/git-snehal/git-snehal/blob/main/assets/News.gif?raw=true" width="100%" alt="Anime News Bot Demo" />
+
+<h1>Anime News Bot</h1>
 
 ### *A Telegram bot that collects anime news, posts each story once, attaches the official trailer, and adds weekly Netflix charts and IMDb episode ratings with images it draws itself.*
 
@@ -12,10 +14,11 @@
 | | |
 |---|---|
 | 🎬 **Trailers found much more often** | Official YouTube channels are now feeds (Crunchyroll, Netflix Anime, Aniplex USA, TOHO animation, KADOKAWA, Muse Asia), so trailers arrive with the video attached. The YouTube search matches every name a show has (English, romaji, synonyms from AniList) and only needs most of a long name. |
-| 🏷 **Correct news type** | The headline decides the label. "Movie Sets Theatrical Release for May 2027" is a **Release Date** post, even when the article also mentions a trailer (that trailer is still attached as a bonus). |
+| 🏷 **Correct news type** | The headline decides the label. "Movie Sets Theatrical Release for May 2027" is a **Release Date** post, even when the article also mentions a trailer (that trailer is still attached as a bonus). A headline with two kinds of news gets both: "Trailer & Premiere Date Revealed". |
+| 🔤 **One show, one name** | Every show name is looked up on AniList: posts use the official English title (romaji when there is none yet), whether the site wrote "Kusuriya no Hitorigoto" or "The Apothecary Diaries". The same story from two sites is recognised and posted once. Japanese uploads get their official English name, and text is translated with three fallback services. |
 | 🖼 **Portrait key visuals** | The bot looks at the pictures inside the article and prefers a portrait key visual / poster over the wide preview image. |
-| 🌐 **Sites that block your server** | `PAGE_PROXY` (e.g. Cloudflare WARP) is used only after a site answers 403, for article pages and feeds (ANN). |
-| 📺 **Netflix Top 10, weekly** | From Netflix's official data: every anime in any country's Top 10, ranked by number of countries, as a chart image. |
+| 🌐 **Sites that block your server** | `PAGE_PROXY` (e.g. Cloudflare WARP) is used only after a site answers 403, for article pages and feeds. Blocked sites are retried every hour. |
+| 📺 **Netflix worldwide, weekly** | From Netflix's official data: every anime in any of ~90 countries' Top 10, ranked by worldwide points, with a 🌍 badge when it makes Netflix's global list. Drawn as a chart image. |
 | ⭐ **IMDb episode ratings** | Follows the most popular airing anime and posts an episode when it reaches 8.5+ with 300+ votes (configurable), as a portrait rating card. Max 3 a day. |
 | 📄 **/logs** | Get the log as a .txt file: `/logs trailers` shows one line per trailer post with the reason when the video was missing. |
 | 🧹 **Fixes** | Runs from its own folder whatever directory starts it; every new feed is seeded (no backlog floods); `/updateytdlp` error messages no longer break; leftover downloads are cleaned at start; whole-word `BLOCKED_WORDS`. |
@@ -32,7 +35,7 @@
 > **January 6, 2027** • **Netflix** • Studio **TROYCA**
 > > **╰ @YourChannel**
 
-**Regular news** uses the same layout without the tag and is sent silently. **Netflix** and **IMDb** posts are an image the bot draws (1080×1350) with a short caption.
+**Regular news** uses the same layout without the tag and is sent silently. **Netflix** and **IMDb** posts are an image the bot draws (1080×1350, your channel name in the top corner) with a short caption.
 
 ---
 
@@ -86,35 +89,40 @@ That tells you exactly which step failed: the article page (blocked / no video),
 
 ---
 
-## 🌐 Cloudflare WARP for sites that block your server (ANN)
+## 🌐 Cloudflare WARP for sites that block your server (Crunchyroll)
+
+Tested on a VPS: **Crunchyroll's article pages work through WARP** (403 without it); ANN still answers 403 through WARP, so for ANN the bot keeps using its feed.
 
 WARP is Cloudflare's free official client. In **proxy mode** it only opens a local port (40000); nothing else on the server changes. **Do the steps in this order.** Connecting before switching to proxy mode sends *all* the server's traffic through WARP and can cut your SSH session.
 
 ```
 # Debian / Ubuntu
+. /etc/os-release
 curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $VERSION_CODENAME main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
 sudo apt update && sudo apt install -y cloudflare-warp
 
 warp-cli --accept-tos registration new   # 1. register
 warp-cli --accept-tos mode proxy         # 2. PROXY MODE FIRST (important)
 warp-cli --accept-tos connect            # 3. only now connect
-warp-cli status                          # should say Connected (mode: proxy)
+warp-cli --accept-tos status             # should say Connected
 
-# test: should print HTTP 200 instead of 403
-curl -s -o /dev/null -w "%{http_code}\n" -x socks5h://127.0.0.1:40000 -A "Mozilla/5.0" "https://www.animenewsnetwork.com/news/rss.xml?ann-edition=in"
+# test: must print warp=on
+curl -s -x socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep warp
 ```
-If the test shows 200, set `PAGE_PROXY=socks5://127.0.0.1:40000` in `config.env` and restart the bot. If it still shows 403, ANN blocks WARP too; leave `PAGE_PROXY` empty (the YouTube channel feeds still cover most trailers). Remove WARP any time with `sudo apt remove cloudflare-warp`.
+Then set `PAGE_PROXY=socks5://127.0.0.1:40000` in `config.env` and restart the bot. The proxy is only used for a site after it refuses the normal connection, and the bot remembers which sites need it. Remove WARP any time with `warp-cli --accept-tos disconnect; sudo apt remove cloudflare-warp`.
 
 ---
 
-## 📺 Netflix Top 10
+## 📺 Netflix worldwide
 
-Netflix publishes the Top 10 of every country each **Tuesday** (week Mon–Sun) at top10.netflix.com. The bot checks every 6 hours, keeps the titles that are anime (exact title match on AniList), ranks them by how many countries they charted in, and posts once per week. Most weeks have **2–6 anime**; a week with none is skipped. With `TMDB_API_KEY` set, live-action titles get a "Live-action" label and their own poster. Data files are kept in `database/netflix/` (~35 MB).
+Netflix publishes the Top 10 of every country each **Tuesday** (week Mon–Sun) at top10.netflix.com. The bot checks every 6 hours, keeps the titles that are anime (exact title match on AniList), and ranks them by **worldwide points**: every country's list gives #1 = 10 points … #10 = 1, added up over all ~90 countries, so both reach and rank count. An anime that makes Netflix's official global list gets a 🌍 badge with its global rank and views, and goes to the top. Most weeks have **2–6 anime**; a week with none is skipped. With `TMDB_API_KEY` set, live-action titles get a "Live-action" label and their own poster. Data files are kept in `database/netflix/` (~35 MB).
 
 ## ⭐ IMDb episode ratings
 
-Uses IMDb's free datasets (datasets.imdbws.com, **personal and non-commercial use**; every post carries IMDb's required credit line). Every 3 hours the bot refreshes IMDb's daily files, reads the ratings of the episodes of the `IMDB_TRACK_SHOWS` most popular airing anime, and posts an episode that got its first votes in the last 14 days and has `IMDB_MIN_VOTES`+ votes and `IMDB_MIN_RATING`+ (one per check, `IMDB_MAX_PER_DAY` per day). Shows are matched to IMDb through Wikidata, then by title in IMDb's own title list; `/imdbtest` lists any show it could not match. Files are kept in `database/imdb/` (~300 MB; the big title list is refreshed weekly, the others daily).
+Uses IMDb's free datasets (datasets.imdbws.com, **personal and non-commercial use**). Every 3 hours the bot refreshes IMDb's daily files, reads the ratings of the episodes of the `IMDB_TRACK_SHOWS` most popular airing anime, and posts an episode that got its first votes in the last 14 days and has `IMDB_MIN_VOTES`+ votes and `IMDB_MIN_RATING`+ (one per check, `IMDB_MAX_PER_DAY` per day). Shows are matched to IMDb through Wikidata (checked against IMDb's own titles), then by title in IMDb's title list; `/imdbtest` lists any show it could not match. Files are kept in `database/imdb/` (~300 MB; the big title list is refreshed weekly, the others daily).
+
+18+ shows are never followed: with `ADULT_FILTER=strict` (default) that is anything AniList marks 18+ / Hentai plus Ecchi shows with strong nudity; `adult` skips only 18+ / Hentai; `off` follows everything. Shows listed in `ADULT_ALLOW` are always followed (default: Even the Student Council Has Its Holes!, Magical Explorer).
 
 Posters come from AniList (460 px, a little soft) or, with a free `TMDB_API_KEY`, from TMDB in full resolution.
 
@@ -123,9 +131,10 @@ Posters come from AniList (460 px, a little soft) or, with a free `TMDB_API_KEY`
 ## 🩺 Troubleshooting
 
 * **A trailer went out without its video:** `/logs trailers` shows the reason. `blocked (403)` → set up `PAGE_PROXY`. `name mismatch` → the headline's show name differs from YouTube's; tell us the show. `download failed` → `/testtrailer send` and `/ytprobe`.
+* **Text or a title stayed in Japanese:** all three translation services refused the server at that moment; `/logs errors` shows a `Translation failed` line with each service's answer.
 * **Telegram login `[500 RPC_CALL_FAIL]`:** Telegram-side; the bot retries with growing pauses. Keep the clock right (`timedatectl`), run one copy per token.
 * **YouTube downloads fail (`Requested format is not available`, `n challenge solving failed`):** `/updateytdlp`, then `/ytprobe`. A JavaScript runtime (`deno` from requirements.txt) is required. Cloud IPs may need `cookies.txt` (`/setcookies`) or `YTDLP_PROXY`.
-* **Same story posted twice:** same show + same news type within 48 h is one story; plain news needs 3 shared key words.
+* **Same story posted twice:** same show + same news type within 48 h is one story (show names are matched through AniList); plain news needs 3 shared key words.
 * **A YouTube channel posts too much / the wrong things:** switch it off with `DISABLED_FEEDS=YouTube: Muse Asia`. Only uploads whose title says trailer / teaser / PV (and not clip, episode, preview, short…) are used.
 
 ## 🧰 Stack

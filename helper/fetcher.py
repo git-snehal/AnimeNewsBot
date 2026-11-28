@@ -38,7 +38,7 @@ PAGE_PROFILES = [
 _page_pref = {}  # host -> index of the header profile that worked last time, or "curl"
 _BLOCKED = (403, 429, 503)
 BLOCKED_RETRY_SECONDS = 3600
-HOST_BLOCK_SECONDS = 6 * 3600
+HOST_BLOCK_SECONDS = 3600   # Cloudflare sites block on and off: try again after an hour
 _blocked_hosts = {}  # host -> time until which we don't even try (every attempt was refused)
 
 

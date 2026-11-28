@@ -76,6 +76,27 @@ def _english_titles(path: str, week: str) -> set:
     return out
 
 
+def _global_rows(path: str, week: str) -> dict:
+    """{title: row} of Netflix's official global Top 10 lists for this week."""
+    out = {}
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            for r in csv.DictReader(f, delimiter="\t"):
+                if r.get("week") == week:
+                    out.setdefault(r["show_title"], r)
+    except OSError:
+        pass
+    return out
+
+
+def _views(r: dict) -> str:
+    v = (r.get("weekly_views") or "").strip()
+    if not v.isdigit():
+        return ""
+    n = int(v)
+    return f"{n / 1e6:.1f}M views" if n >= 1_000_000 else f"{n / 1e3:.0f}K views"
+
+
 def week_label(week: str) -> str:
     end = date.fromisoformat(week)
     start = end - timedelta(days=6)
@@ -88,7 +109,7 @@ def week_label(week: str) -> str:
 
 async def _is_anime(client, db, title: str, is_film: bool):
     """Cached AniList check. -> AniList media dict, or None."""
-    key = "nf2:" + anilist.norm(title) + (":film" if is_film else ":tv")
+    key = "nf3:" + anilist.norm(title) + (":film" if is_film else ":tv")
     hit = db.cache_get(key)
     if hit is not None and (hit.get("media") or db.cache_get(key, max_age=30 * 86400) is not None):
         return hit.get("media")
@@ -97,8 +118,10 @@ async def _is_anime(client, db, title: str, is_film: bool):
     return media
 
 
-async def collect(client, db, rows: list, english: set) -> list:
-    """Anime in this week's lists, most countries first."""
+async def collect(client, db, rows: list, english: set, global_rows: dict = None) -> list:
+    """Anime in this week's lists, ranked by worldwide points: every country's Top 10 gives #1 = 10 points ... #10 = 1,
+    added up over all ~90 countries. That rewards reach AND rank."""
+    global_rows = global_rows or {}
     titles = {}
     for r in rows:
         titles.setdefault(r["show_title"], []).append(r)
@@ -126,14 +149,19 @@ async def collect(client, db, rows: list, english: set) -> list:
         if extra and extra.get("animated") is False:
             sub += " • Live-action"
         countries = sorted({r["country_name"] for r in rs})
+        g = global_rows.get(title)
         found.append({
             "title": title, "sub": sub, "countries": len(countries), "best": int(rs[0]["weekly_rank"]),
+            "points": sum(11 - int(r["weekly_rank"]) for r in rs),
+            "global": ({"rank": int(g["weekly_rank"]), "list": g["category"].replace("(", "").replace(")", ""),
+                        "views": _views(g)} if g else None),
             "best_country": rs[0]["country_name"], "country_list": countries,
             "weeks": max(int(r.get("cumulative_weeks_in_top_10") or 1) for r in rs),
             "poster_url": (extra or {}).get("poster") or (media.get("coverImage") or {}).get("extraLarge"),
             "anilist": media,
         })
-    found.sort(key=lambda x: (-x["countries"], x["best"], x["title"]))
+    found.sort(key=lambda x: (x["global"] is None, x["global"]["rank"] if x["global"] else 0,
+                              -x["points"], x["best"], x["title"]))
     return found
 
 
@@ -141,10 +169,12 @@ def _caption(items: list, week: str) -> str:
     lines = []
     for i, it in enumerate(items, 1):
         c = it["countries"]
-        lines.append(f"{i}. <b>{esc(it['title'])}</b> ({esc(it['sub'])}) — Top 10 in {c} "
-                     f"{'country' if c == 1 else 'countries'}, best #{it['best']} in {esc(it['best_country'])}")
+        g = it.get("global")
+        badge = (f"🌍 #{g['rank']} Global {esc(g['list'])}" + (f" ({g['views']})" if g["views"] else "") + " · ") if g else ""
+        lines.append(f"{i}. <b>{esc(it['title'])}</b> ({esc(it['sub'])}) — {badge}Top 10 in {c} "
+                     f"{'country' if c == 1 else 'countries'}, #{it['best']} in {esc(it['best_country'])}")
     return "\n\n".join([
-        "✦ <b>Netflix Top 10</b> — <i>Anime This Week</i>",
+        "✦ <b>Netflix Worldwide</b> — <i>Top Anime This Week</i>",
         "<blockquote expandable>" + "\n".join(lines) + "</blockquote>" if len(lines) > 3 else
         "<blockquote>" + "\n".join(lines) + "</blockquote>",
         f"<b>{esc(week_label(week))}</b> • <b>Netflix</b>",
@@ -158,21 +188,23 @@ async def build(client, db):
     await _download(client, db, GLOBAL_URL, os.path.join(DATA_DIR, "global.tsv"))
     week, rows = await asyncio.to_thread(_latest_week, os.path.join(DATA_DIR, "countries.tsv"))
     english = await asyncio.to_thread(_english_titles, os.path.join(DATA_DIR, "global.tsv"), week)
-    items = (await collect(client, db, rows, english))[:NETFLIX_MAX_ROWS]
+    global_rows = await asyncio.to_thread(_global_rows, os.path.join(DATA_DIR, "global.tsv"), week)
+    items = (await collect(client, db, rows, english, global_rows))[:NETFLIX_MAX_ROWS]
     if not items:
         return {"week": week, "items": []}
     cards = []
     for it in items:
         c = it["countries"]
+        reach = f"Top 10 in {c} {'country' if c == 1 else 'countries'}"
+        g = it.get("global")
         cards.append({
             "title": it["title"], "sub": it["sub"], "poster": await fetch_bytes(client, it["poster_url"]),
-            "line1": f"Top 10 in {c} {'country' if c == 1 else 'countries'}",
-            "line2": f"Best: #{it['best']} in {it['best_country']}",
+            "line1": (f"GLOBAL #{g['rank']} · {g['list']}" + (f" · {g['views']}" if g["views"] else "")) if g else reach,
+            "line2": (f"{reach} · #{it['best']} in {it['best_country']}" if g else f"#{it['best']} in {it['best_country']}"),
             "line3": ", ".join(it["country_list"]),
         })
     image = await asyncio.to_thread(
-        netflix_chart, cards, "ANIME IN THE NETFLIX TOP 10", f"Week of {week_label(week)}", SIGNATURE,
-        "Data: Netflix Top 10 (top10.netflix.com)  •  Images: " + ("TMDB / AniList" if TMDB_API_KEY else "AniList"))
+        netflix_chart, cards, "ANIME ON NETFLIX: WORLDWIDE TOP", f"Week of {week_label(week)}", SIGNATURE)
     return {"week": week, "items": items, "image": image, "caption": _caption(items, week)}
 
 
@@ -186,8 +218,7 @@ async def post_week(app, db, client, chat_id, force=False):
         if not force:
             db.set_meta("netflix_last_week", res["week"])
         return res
-    msg = await send_image(app, chat_id, res["image"], res["caption"], keyboard([("🔗 Netflix Top 10", TOP10_PAGE)]),
-                           silent=True, name="netflix_top10.jpg")
+    msg = await send_image(app, chat_id, res["image"], res["caption"], None, silent=True, name="netflix_top10.jpg")
     if not force:
         db.set_meta("netflix_last_week", res["week"])
         db.add_posted(f"netflix-top10:{res['week']}", f"Netflix Top 10 anime {res['week']}", source="Netflix Top 10",

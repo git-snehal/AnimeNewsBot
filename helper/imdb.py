@@ -6,7 +6,7 @@
 3. An episode that got its first votes recently and reaches IMDB_MIN_VOTES votes and IMDB_MIN_RATING gets a post:
    our own portrait card (poster + gold rating) and a short caption. At most IMDB_MAX_PER_DAY a day, one per check.
 
-IMDb's terms for these files require the credit line we add to every post.
+Data: IMDb's daily datasets, for personal and non-commercial use.
 """
 import asyncio
 import csv
@@ -31,7 +31,7 @@ BASE = "https://datasets.imdbws.com/"
 DATA_DIR = os.path.join("database", "imdb")
 WIKIDATA = "https://query.wikidata.org/sparql"
 WD_QUERY = "SELECT ?anilist ?imdb WHERE { ?item wdt:P8729 ?anilist; wdt:P345 ?imdb. }"
-CREDIT = "Information courtesy of IMDb (https://www.imdb.com). Used with permission."
+
 CHECK_EVERY = 3 * 3600
 SHOWS_EVERY = 3 * 86400        # refresh the list of followed shows
 BASICS_EVERY = 7 * 86400       # IMDb's big title list, only needed to match new shows
@@ -100,7 +100,7 @@ def _basics_index(path: str):
                 continue
             year = int(p[5]) if p[5].isdigit() else None
             for t in {p[2], p[3]}:
-                key = anilist.norm(t)
+                key = anilist.key(t)
                 if key:
                     idx.setdefault(key, []).append((p[0], year))
                     titles.setdefault(p[0], set()).add(key)
@@ -108,7 +108,7 @@ def _basics_index(path: str):
 
 
 def _names_match(titles: set, chain: list) -> bool:
-    return bool(titles & {anilist.norm(n) for m in chain for n in anilist.names(m)})
+    return bool(titles & {anilist.key(n) for m in chain for n in anilist.names(m)})
 
 
 def _match_basics(idx: dict, chain: list):
@@ -118,7 +118,7 @@ def _match_basics(idx: dict, chain: list):
     for media in chain:
         year = (media.get("startDate") or {}).get("year")
         for name in anilist.names(media):
-            for tt, y in idx.get(anilist.norm(name), []):
+            for tt, y in idx.get(anilist.key(name), []):
                 if year is not None and y is not None and abs(y - year) <= 1:
                     return tt
     return None
@@ -263,7 +263,6 @@ async def build_post(client, db, ep: dict, shows: list):
         f"from {ep['votes']:,} votes{_season_note(db, ep)}.</blockquote>",
         f"<b>IMDb</b> • <b>{ep['votes']:,} votes</b>",
         signature_html(),
-        f"<i>{esc(CREDIT)}</i>",
     ])
     url = f"https://www.imdb.com/title/{ep['ep_id']}/"
     return image, caption, url, show
@@ -286,8 +285,7 @@ async def post_next(app, db, client) -> bool:
             db.conn.execute("UPDATE imdb_episodes SET posted_at = -1 WHERE ep_id = ?", (ep["ep_id"],))
             db.conn.commit()
             continue
-        msg = await send_image(app, CHANNEL_ID, image, caption, keyboard([("⭐ IMDb", url)]), silent=True,
-                               name="rating.jpg")
+        msg = await send_image(app, CHANNEL_ID, image, caption, None, silent=True, name="rating.jpg")
         db.conn.execute("UPDATE imdb_episodes SET posted_at = ? WHERE ep_id = ?", (int(time.time()), ep["ep_id"]))
         db.conn.commit()
         db.add_posted(url, f"{show['name']} S{ep['season']}E{ep['episode']} IMDb rating", source="IMDb ratings",
@@ -331,7 +329,7 @@ async def test_report(app, db, client, chat_id) -> str:
     best = ready[:1] or candidates(db, ignore_rules=True)[:1]
     if best:
         image, caption, url, show = await build_post(client, db, best[0], shows)
-        await send_image(app, chat_id, image, caption, keyboard([("⭐ IMDb", url)]), name="rating.jpg")
+        await send_image(app, chat_id, image, caption, None, name="rating.jpg")
         lines.append(f"Preview sent: {esc(show['name'])} S{best[0]['season']}E{best[0]['episode']} "
                      f"({best[0]['rating']:.1f}, {best[0]['votes']:,} votes)"
                      + ("" if ready else " — below the posting rules, shown only as a preview"))

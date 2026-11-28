@@ -12,6 +12,7 @@ from pyrogram.types import InputMediaVideo
 
 from config import (
     CHANNEL_ID,
+    SHOW_NAME_STYLE,
     DOWNLOAD_TRAILERS,
     MAX_RETRIES,
     PAGE_VIDEO_FALLBACK,
@@ -33,7 +34,7 @@ from helper.pagevideo import fetch_page_info
 from helper.parser import KIND_NAME, clean_text, enrich
 from helper.publish import fetch_bytes, flood_safe, keyboard
 from helper.state import state
-from helper.story import kinds_compatible, same_news, same_story
+from helper.story import kinds_compatible, same_news, same_story, tokens as story_tokens
 from helper.translator import translate_if_needed
 
 log = logging.getLogger(__name__)
@@ -41,20 +42,48 @@ _failures = defaultdict(int)
 
 
 # ------------------------------------------------------------------ preparing
-async def _prepare(article: dict) -> dict:
+async def _prepare(article: dict, client=None) -> dict:
     title = await asyncio.to_thread(translate_if_needed, clean_text(article["title"]))
     body = await asyncio.to_thread(translate_if_needed, clean_text(article["body_html"]))
     a = enrich(article, title, body)
     rules = RSS_FEEDS.get(article["source"])
     a["plain_header"] = bool(isinstance(rules, dict) and rules.get("plain_headers"))
     if a.get("youtube_feed"):
-        # Japanese uploads: 『Show』 ... translate the show name on its own, so it isn't mixed into the sentence
+        # Japanese uploads: 『Show』 ... use the show's official English name (AniList), else translate the name alone
         m = re.search(r"[『「]([^』」]{2,80})[』」]", article["title"])
         if m:
-            name = await asyncio.to_thread(translate_if_needed, re.sub(r"^(?:劇場版|TVアニメ)\s*", "", m.group(1)))
-            if name and name != m.group(1):
-                a["show"] = name.strip(" '\"“”")
+            native = re.sub(r"^(?:劇場版|TVアニメ|映画)\s*", "", m.group(1)).strip()
+            media = await anilist.find_by_native(client, native) if client else None
+            if media:
+                _set_show(a, anilist.preferred_name(media, SHOW_NAME_STYLE), media)
+            else:
+                name = await asyncio.to_thread(translate_if_needed, native)
+                if name and name != native:
+                    _set_show(a, name.strip(" '\"“”"))
+            return a
+    if a.get("show") and client:
+        # one show, one name: "Kusuriya no Hitorigoto" and "The Apothecary Diaries" are recognised as the same show,
+        # so the same story from two sites is posted once. No exact AniList match -> keep the headline's name.
+        media = await anilist.find_exact_show(client, a["show"])
+        if media:
+            t = media.get("title") or {}
+            if SHOW_NAME_STYLE == "romaji" or t.get("english"):
+                name = anilist.preferred_name(media, SHOW_NAME_STYLE)
+            else:
+                name = a["show"]   # AniList has no English title yet: keep the site's name for display
+            if name and anilist.norm(name) != anilist.norm(a["show"]):
+                log.info("Show name %r -> %r (AniList)", a["show"], name)
+            _set_show(a, name or a["show"], media)
     return a
+
+
+def _set_show(a: dict, name: str, media: dict = None):
+    """`name` is what the post shows. Matching (same story from another site) uses AniList's romaji title when the
+    show is known, so every way of writing the name gives the same story key."""
+    a["show"] = name
+    canonical = anilist.preferred_name(media, "romaji") if media else name
+    a["story_tokens"] = " ".join(sorted(story_tokens(canonical or name)))
+    a["search_name"] = name
 
 
 def _same(a: dict, b: dict) -> bool:
@@ -342,7 +371,7 @@ async def _sleep_or_wake():
         pass
 
 
-async def _seed(db, articles: list) -> list:
+async def _seed(db, articles: list, client=None) -> list:
     """A feed seen for the first time (new install, or a feed added later, like the YouTube channels): mark what it
     has right now as seen instead of posting its whole backlog. -> the articles that may be posted."""
     if not SEED_ON_FIRST_RUN:
@@ -354,7 +383,7 @@ async def _seed(db, articles: list) -> list:
             keep.append(article)
             continue
         try:
-            a = await _prepare(article)
+            a = await _prepare(article, client)
             kind, tokens, ttokens = a["kind"], a["story_tokens"], a["title_tokens"]
         except Exception:
             kind, tokens, ttokens = None, None, None
@@ -377,12 +406,12 @@ async def broadcast_news_loop(app, db):
                 articles = await fetch_new_articles(client, db)
                 state.last_cycle_at = datetime.now(timezone.utc)
                 state.last_cycle_found = len(articles)
-                articles = await _seed(db, articles)
+                articles = await _seed(db, articles, client)
 
                 prepared = []
                 for article in articles:
                     try:
-                        prepared.append(await _prepare(article))
+                        prepared.append(await _prepare(article, client))
                     except Exception:
                         log.exception("Could not prepare %s", article["link"])
 

@@ -47,6 +47,9 @@ SILENT_REGULAR_NEWS = _bool("SILENT_REGULAR_NEWS", True)
 PIN_TRAILERS = _bool("PIN_TRAILERS", False)
 # Prefer a portrait picture (key visual / poster) from inside the article over the wide preview image.
 PORTRAIT_IMAGES = _bool("PORTRAIT_IMAGES", True)
+# Show names in posts: "english" = the official English title (romaji when there is none yet), or "romaji".
+# Every site's way of writing the name is looked up on AniList, so one show always has one name.
+SHOW_NAME_STYLE = (_env("SHOW_NAME_STYLE", "english") or "english").strip().lower()
 
 # Titles containing any of these whole words/phrases (comma separated, case-insensitive) are never posted.
 BLOCKED_WORDS = [w.strip().lower() for w in _env("BLOCKED_WORDS", "puzzles vol,recap").split(",") if w.strip()]
@@ -133,6 +136,12 @@ IMDB_MIN_RATING = float(_env("IMDB_MIN_RATING", "8.5"))
 IMDB_MIN_VOTES = int(_env("IMDB_MIN_VOTES", "300"))
 IMDB_MAX_PER_DAY = int(_env("IMDB_MAX_PER_DAY", "3"))
 IMDB_TRACK_SHOWS = int(_env("IMDB_TRACK_SHOWS", "60"))   # most popular airing anime to follow
+# 18+ shows are never followed. strict = also Ecchi shows with strong nudity (AniList "Nudity" tag 60%+);
+# adult = only shows AniList marks 18+ / Hentai; off = follow everything.
+ADULT_FILTER = (_env("ADULT_FILTER", "strict") or "strict").strip().lower()
+# Shows that are always followed even if the filter above would skip them (comma separated, any name AniList knows).
+ADULT_ALLOW = [x.strip() for x in _env(
+    "ADULT_ALLOW", "Even the Student Council Has Its Holes!,Magical Explorer").split(",") if x.strip()]
 IMDB_WINDOW_DAYS = 14                                    # only episodes that got their first votes recently
 
 # ---- Daily report ----

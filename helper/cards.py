@@ -52,6 +52,24 @@ def _pill(img, text, cy, font, fill=(0, 0, 0), color=WHITE):
     d.text((W / 2, cy), text, font=font, fill=color, anchor="mm")
 
 
+def _corner_handle(img, handle: str, side: str = "left", cy: int = 58, accent=GOLD):
+    """Channel name in a top corner: plain text with a soft shadow and a small accent mark, no box."""
+    f = _font(30, "Bold")
+    d = ImageDraw.Draw(img)
+    tw = d.textlength(handle, font=f)
+    mark_w = 20
+    x = 52 if side == "left" else W - 52 - tw - mark_w - 12
+    shadow = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shadow)
+    sd.text((x + mark_w + 12 + 1, cy + 3), handle, font=f, fill=(0, 0, 0, 230), anchor="lm")
+    sd.polygon([(x + 10, cy - 10 + 3), (x + 20, cy + 3), (x + 10, cy + 10 + 3), (x, cy + 3)], fill=(0, 0, 0, 200))
+    img = Image.alpha_composite(img, shadow.filter(ImageFilter.GaussianBlur(5)))
+    d = ImageDraw.Draw(img)
+    d.polygon([(x + 10, cy - 10), (x + 20, cy), (x + 10, cy + 10), (x, cy)], fill=accent)   # small diamond
+    d.text((x + mark_w + 12, cy), handle, font=f, fill=WHITE, anchor="lm")
+    return img
+
+
 def _fit_text(d, text, make_font, sizes, max_w):
     """Largest font size from `sizes` at which `text` fits in max_w; wraps into 2 lines if even the smallest doesn't."""
     for size in sizes:
@@ -81,7 +99,7 @@ def _fmt_votes(n: int) -> str:
 
 
 def rating_card(poster: bytes, show: str, season, episode, rating: float, votes: int, handle: str,
-                credit: str = "Rating data: IMDb") -> bytes:
+                credit: str = "") -> bytes:
     """Portrait card: blurred poster background, the poster, show name, Season • Episode, gold ★ rating, votes."""
     cover = open_image(poster)
     bg = ImageOps.fit(cover, (W, H)).filter(ImageFilter.GaussianBlur(40))
@@ -95,14 +113,15 @@ def rating_card(poster: bytes, show: str, season, episode, rating: float, votes:
     poster_img = ImageOps.fit(cover, (pw, ph), Image.LANCZOS).convert("RGBA")
     mask = Image.new("L", (pw, ph), 0)
     ImageDraw.Draw(mask).rounded_rectangle([0, 0, pw, ph], 22, fill=255)
-    px, py = (W - pw) // 2, 110
+    px, py = (W - pw) // 2, 104
     shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     ImageDraw.Draw(shadow).rounded_rectangle([px + 8, py + 18, px + pw + 8, py + ph + 18], 26, fill=(0, 0, 0, 170))
     bg = Image.alpha_composite(bg, shadow.filter(ImageFilter.GaussianBlur(18)))
     bg.paste(poster_img, (px, py), mask)
     d = ImageDraw.Draw(bg)
 
-    _pill(bg, handle, 60, _font(30, "SemiBold"))
+    bg = _corner_handle(bg, handle, "left", 56)
+    d = ImageDraw.Draw(bg)
 
     y = py + ph + 46
     tag, f = "EPISODE RATING", _font(26, "Bold")
@@ -131,11 +150,12 @@ def rating_card(poster: bytes, show: str, season, episode, rating: float, votes:
 
     y = min(y + 92, H - 80)
     d.text((W / 2, y), f"{_fmt_votes(votes)} votes on IMDb", font=_font(32, "SemiBold"), fill=(235, 235, 235), anchor="mm")
-    d.text((W / 2, H - 34), credit, font=_font(22), fill=(140, 140, 150), anchor="mm")
+    if credit:
+        d.text((W / 2, H - 32), credit, font=_font(20), fill=(135, 135, 145), anchor="mm")
     return _to_jpeg(bg)
 
 
-def netflix_chart(items: list, heading: str, subheading: str, handle: str, footer: str) -> bytes:
+def netflix_chart(items: list, heading: str, subheading: str, handle: str, footer: str = "") -> bytes:
     """items: [{"title", "sub", "line1", "line2", "line3", "poster": bytes|None}] in rank order (1-8 rows)."""
     bg = Image.new("RGB", (W, H), (12, 12, 16))
     glow = Image.new("RGB", (W, H), (0, 0, 0))
@@ -143,14 +163,15 @@ def netflix_chart(items: list, heading: str, subheading: str, handle: str, foote
     bg = Image.blend(bg, glow.filter(ImageFilter.GaussianBlur(120)), 0.6).convert("RGBA")
     d = ImageDraw.Draw(bg)
 
-    _pill(bg, handle, 57, _font(28, "SemiBold"))
-    hf, _ = _fit_text(d, heading, _bebas, [92, 84, 76, 68], W - 100)
-    d.text((W / 2, 150), heading, font=hf, fill=WHITE, anchor="mm")
-    d.text((W / 2, 222), subheading, font=_font(32, "Medium"), fill=(210, 210, 215), anchor="mm")
+    bg = _corner_handle(bg, handle, "right", 52, accent=RED)
+    d = ImageDraw.Draw(bg)
+    hf, _ = _fit_text(d, heading, _bebas, [92, 84, 76, 68, 62, 56], W - 100)
+    d.text((W / 2, 156), heading, font=hf, fill=WHITE, anchor="mm")
+    d.text((W / 2, 226), subheading, font=_font(32, "Medium"), fill=(210, 210, 215), anchor="mm")
     d.rectangle([W / 2 - 60, 262, W / 2 + 60, 268], fill=RED)
 
     n = max(1, len(items))
-    gap, top, bottom = 18, 300, H - 76
+    gap, top, bottom = 18, 300, (H - 76 if footer else H - 50)
     row_h = min(300, (bottom - top - gap * (n - 1)) / n)
     k = row_h / 300
     y = top
@@ -195,5 +216,6 @@ def netflix_chart(items: list, heading: str, subheading: str, handle: str, foote
             d.text((tx, ty + hh / 2), text, font=f, fill=color, anchor="lm")
             ty += hh
         y += row_h + gap
-    d.text((W / 2, H - 34), footer, font=_font(22), fill=(130, 130, 140), anchor="mm")
+    if footer:
+        d.text((W / 2, H - 34), footer, font=_font(22), fill=(130, 130, 140), anchor="mm")
     return _to_jpeg(bg)
