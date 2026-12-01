@@ -11,7 +11,11 @@ MEDIA_KINDS = ("trailer", "teaser", "pv")
 
 
 def norm_title(title: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).strip()
+    t = (title or "").lower()
+    if re.search(r"[぀-ヿ一-鿿가-힯]", t):
+        # Japanese / Chinese / Korean headline: keep its letters, or every "第10話..." title would become just "10"
+        return re.sub(r"[\W_]+", " ", t).strip()
+    return re.sub(r"[^a-z0-9]+", " ", t).strip()
 
 
 class Database:
@@ -56,6 +60,7 @@ class Database:
             ("message_id", "INTEGER"),             # the channel message, so a video can be added to it later
             ("sent_as", "TEXT"),                   # video | photo | photo_upload | text
             ("caption", "TEXT"),                   # exact HTML caption that was sent
+            ("video_id", "TEXT"),                  # YouTube id of the post's video: another video is another story
         ):
             if name not in cols:
                 self.conn.execute(f"ALTER TABLE articles ADD COLUMN {name} {ddl}")
@@ -114,25 +119,28 @@ class Database:
         return row is not None
 
     def add_posted(self, link: str, title: str, source=None, kind=None, has_video=False, status="posted",
-                   story_tokens=None, message_id=None, sent_as=None, caption=None, title_tokens=None):
+                   story_tokens=None, message_id=None, sent_as=None, caption=None, title_tokens=None, video_id=None):
         self.conn.execute(
             "INSERT OR IGNORE INTO articles (link, title_norm, posted_at, source, kind, has_video, status, "
-            "story_tokens, message_id, sent_as, caption, title_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "story_tokens, message_id, sent_as, caption, title_tokens, video_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (link, norm_title(title), int(time.time()), source, kind, int(bool(has_video)), status,
-             story_tokens, message_id, sent_as, caption, title_tokens),
+             story_tokens, message_id, sent_as, caption, title_tokens, video_id),
         )
         self.conn.commit()
 
     STORY_WINDOW = 48 * 3600
 
-    def find_story(self, story_tokens: str, kind, title_tokens: str = ""):
+    def find_story(self, story_tokens: str, kind, title_tokens: str = "", video_id: str = None):
         """The post (any outlet, last 48h) that covers the same story, or None.
 
         News with a type (trailer, season, cast...) matches on show name + type.
-        Plain news (no type) matches on the whole headline, more strictly."""
+        Plain news (no type) matches on the whole headline, more strictly.
+        Trailers / teasers / PVs: when both sides know their YouTube video and the videos differ, it's a new video
+        of the same show, so a new story (the second film of an anthology, a character PV after the main trailer)."""
         cutoff = int(time.time()) - self.STORY_WINDOW
         cols = ("id", "link", "kind", "story_tokens", "title_tokens", "status", "has_video", "message_id",
-                "sent_as", "caption")
+                "sent_as", "caption", "video_id")
         rows = self.conn.execute(
             f"SELECT {', '.join(cols)} FROM articles WHERE status IN ('posted', 'seeded') AND posted_at >= ? "
             "ORDER BY id DESC", (cutoff,),
@@ -143,13 +151,32 @@ class Database:
             if kind and kind != "news":
                 if (row["story_tokens"] and kinds_compatible(kind, row["kind"])
                         and same_story(mine, row["story_tokens"].split())):
+                    if (kind in MEDIA_KINDS and video_id and row["video_id"] and video_id != row["video_id"]):
+                        continue  # same show, different video
                     return row
             elif row["kind"] in (None, "news") and row["title_tokens"] and same_news(mine_title, row["title_tokens"].split()):
                 return row
         return None
 
-    def mark_video_added(self, row_id: int):
-        self.conn.execute("UPDATE articles SET has_video = 1, sent_as = 'video' WHERE id = ?", (row_id,))
+    def story_videos(self, story_tokens: str, kind, video_id: str) -> list:
+        """Posts (last 48h) of the same show and video type that have ANOTHER video: candidates for 'the same
+        trailer uploaded again by another channel'."""
+        if kind not in MEDIA_KINDS or not video_id:
+            return []
+        cutoff = int(time.time()) - self.STORY_WINDOW
+        cols = ("id", "link", "kind", "story_tokens", "title_tokens", "status", "has_video", "message_id",
+                "sent_as", "caption", "video_id")
+        rows = self.conn.execute(
+            f"SELECT {', '.join(cols)} FROM articles WHERE status = 'posted' AND posted_at >= ? AND video_id IS NOT NULL "
+            "AND video_id != ? ORDER BY id DESC", (cutoff, video_id),
+        ).fetchall()
+        mine = (story_tokens or "").split()
+        return [dict(zip(cols, r)) for r in rows
+                if r[3] and kinds_compatible(kind, r[2]) and same_story(mine, r[3].split())]
+
+    def mark_video_added(self, row_id: int, video_id: str = None):
+        self.conn.execute("UPDATE articles SET has_video = 1, sent_as = 'video', video_id = COALESCE(?, video_id) "
+                          "WHERE id = ?", (video_id, row_id))
         self.conn.commit()
 
     # ------------------------------------------------------------------ statistics

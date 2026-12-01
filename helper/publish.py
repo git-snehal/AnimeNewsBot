@@ -51,14 +51,20 @@ async def send_image(app, chat_id, image: bytes, caption: str, kb=None, silent=T
     return await flood_safe(go)
 
 
+def _is_image(head: bytes) -> bool:
+    return head.startswith((b"\xff\xd8\xff", b"\x89PNG", b"GIF8")) or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+
+
 async def fetch_bytes(client: httpx.AsyncClient, url: str, max_mb: int = 15):
     """Download a picture; None when it fails or isn't an image."""
     if not url:
         return None
     try:
         r = await client.get(url, headers=UA, timeout=30, follow_redirects=True)
-        if r.status_code != 200 or not r.headers.get("content-type", "").startswith("image/") \
-                or len(r.content) > max_mb * 1024 * 1024:
+        if r.status_code != 200 or len(r.content) > max_mb * 1024 * 1024:
+            return None
+        # some image hosts (Animage Plus) label pictures "binary/octet-stream": check the bytes, not just the label
+        if not (r.headers.get("content-type", "").startswith("image/") or _is_image(r.content[:16])):
             return None
         return r.content
     except Exception as e:

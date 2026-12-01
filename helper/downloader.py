@@ -721,6 +721,23 @@ async def diagnose_video(url: str) -> dict:
         return {"ok": False, "error": str(e), "n_formats": 0}
 
 
+def _duration_sync(url: str):
+    with _cookie_copy() as ck:
+        opts = _base_opts(cookiefile=ck) | {"skip_download": True, "ignore_no_formats_error": True, "noplaylist": True}
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    return (info or {}).get("duration")
+
+
+async def video_duration(url: str):
+    """Length of a YouTube video in seconds (metadata only, nothing is downloaded), or None."""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_duration_sync, url), timeout=60)
+    except Exception as e:
+        log.info("Could not read the length of %s: %s", url, type(e).__name__)
+        return None
+
+
 async def search_trailer(show: str, kind_name: str, article_title: str = "", published=None, alt_names=None):
     """-> (match dict or None, why nothing matched)"""
     try:

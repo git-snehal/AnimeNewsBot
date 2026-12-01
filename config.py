@@ -47,6 +47,15 @@ SILENT_REGULAR_NEWS = _bool("SILENT_REGULAR_NEWS", True)
 PIN_TRAILERS = _bool("PIN_TRAILERS", False)
 # Prefer a portrait picture (key visual / poster) from inside the article over the wide preview image.
 PORTRAIT_IMAGES = _bool("PORTRAIT_IMAGES", True)
+# Episode previews ("Black Clover Season 2 Episode 10 Story & Preview Stills"): post them, and show up to 4 stills
+# from the article as one grid picture.
+PREVIEW_POSTS = _bool("PREVIEW_POSTS", True)
+PREVIEW_COLLAGE = _bool("PREVIEW_COLLAGE", True)
+# Merch / collab news (goods, figures, kuji, cafés) from the Japanese sites: off, cap (MERCH_PER_DAY a day, only shows
+# with MERCH_MIN_POPULARITY+ AniList users, so the big shows), or on (all of it, roughly doubles the posts a day).
+MERCH_POSTS = (_env("MERCH_POSTS", "cap") or "cap").strip().lower()
+MERCH_PER_DAY = int(_env("MERCH_PER_DAY", "3"))
+MERCH_MIN_POPULARITY = int(_env("MERCH_MIN_POPULARITY", "50000"))
 # Show names in posts: "english" = the official English title (romaji when there is none yet), or "romaji".
 # Every site's way of writing the name is looked up on AniList, so one show always has one name.
 SHOW_NAME_STYLE = (_env("SHOW_NAME_STYLE", "english") or "english").strip().lower()
@@ -108,6 +117,32 @@ RSS_FEEDS = {
         "urls": ["https://comicbook.com/category/anime/feed/"],
         "allow_paths": ["/anime/news/"],
         "plain_headers": True,
+        "anime_check": True,   # files Hollywood animation (Hello Kitty movie) under anime: skip what isn't anime
+    },
+    # ORICON's English anime news: fast on episode preview stills (Black Clover, Blue Box...) and announcements.
+    "Japan Anime News (ORICON)": "https://us.oricon-group.com/_feed/user/oriconstyle.xml",
+    # Covers most of what Anime News Network reports, while ANN blocks the server.
+    "MyAnimeList News": "https://myanimelist.net/rss/news.xml",
+    # Japanese sites: official news appears here first (episode preview stills hours or a day before English sites).
+    # "japanese": only headlines of a known news type are taken (helper/jpnews.py), then translated.
+    "PASH! PLUS": {"urls": ["https://www.pashplus.jp/feed/"], "japanese": True},
+    "ABEMA TIMES": {"urls": ["https://times.abema.tv/list/feed/rss"], "allow_categories": ["アニメニュース"],
+                    "japanese": True},
+    # No RSS feed: their "latest articles" page is read instead (helper/listpages.py). The fastest three on episode
+    # previews. If a site changes its layout, /feeds shows it as failed and the rest keeps working.
+    "Animate Times": {
+        "urls": ["https://www.animatetimes.com/index.php?p=1"], "japanese": True, "limit": 30,
+        "html_list": {"item": "a.c-headline-link", "link": r"/news/details\.php\?id=\d+", "title": ".c-headline-text"},
+    },
+    "Animage Plus": {
+        "urls": ["https://animageplus.jp/articles/lists"], "japanese": True, "limit": 30,
+        "allow_categories": ["アニメ"],   # 二次元（アニメ）/情報, /グッズ... not 三次元（特撮）
+        "html_list": {"item": "a[href*='/articles/detail/']", "link": r"/articles/detail/\d+", "title": "p.tit",
+                      "category": "p.cat"},
+    },
+    "The Television": {
+        "urls": ["https://thetv.jp/news/search/?c=anime"], "japanese": True, "limit": 30,
+        "html_list": {"item": "li.thumblist__item", "link": r"/news/detail/\d+/?$", "title": "p.item-text"},
     },
     "Crunchyroll News": [
         "https://cr-news-api-service.prd.crunchyrollsvc.com/v1/en-US/rss",

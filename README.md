@@ -114,6 +114,25 @@ Then set `PAGE_PROXY=socks5://127.0.0.1:40000` in `config.env` and restart the b
 
 ---
 
+## 🇯🇵 Japanese sources and episode previews
+
+Official news appears on Japanese sites first: episode preview stills hours (often a day) before English sites. The bot reads **PASH! PLUS** and **ABEMA TIMES** (RSS, anime category) and **Animate Times**, **Animage Plus** and **The Television** (no RSS: their "latest articles" page is read, rules in `config.py`, code in `helper/listpages.py`). If one of these sites changes its layout, `/feeds` shows it as failed and the log says "no articles found on the page"; everything else keeps working. It decides from the **Japanese headline**, before translating anything, whether it's news:
+
+| Posted | Headline says |
+|---|---|
+| Episode preview (one post per episode, up to 4 stills as one grid picture) | 第N話 + あらすじ / 先行カット / 場面カット |
+| Trailer / teaser / PV | 予告, 本予告, ティザー, PV |
+| Key visual · cast · release date · new anime · new season · anime games | キービジュアル · キャスト · 放送開始/公開決定 · アニメ化/制作決定 · 第2期 · ゲーム化/事前登録 |
+| Merch & collabs (`MERCH_POSTS`) | コラボ, グッズ, 一番くじ, フィギュア, カフェ |
+
+Never posted: fan-reaction articles, "where to watch" guides, VTubers, gravure, sports, politics, non-anime brands. The show's official English name comes from AniList (machine translation when AniList doesn't know it yet), and the text is translated. When ORICON, Crunchyroll or MyAnimeList publish the same news later, it is recognised as the same story and not posted again.
+
+English episode previews (ORICON's "Episode 10 Story & Preview Stills", Anime Corner's "Preview Images") get the same one-post-per-episode treatment.
+
+Settings: `PREVIEW_POSTS`, `PREVIEW_COLLAGE`, `MERCH_POSTS=off|cap|on` (cap: `MERCH_PER_DAY` a day, only shows with `MERCH_MIN_POPULARITY`+ AniList users). Switch a source off with `DISABLED_FEEDS=` and its name: `PASH! PLUS`, `ABEMA TIMES`, `Animate Times`, `Animage Plus`, `The Television`, `Japan Anime News (ORICON)`, `MyAnimeList News`.
+
+**Trailers re-uploaded by another channel** (Japanese channel and Aniplex USA, a subbed re-upload) are posted once: the bot compares the frames YouTube generates for each video. A different trailer of the same show (a second film, a character PV) is always posted.
+
 ## 📺 Netflix worldwide
 
 Netflix publishes the Top 10 of every country each **Tuesday** (week Mon–Sun) at top10.netflix.com. The bot checks every 6 hours, keeps the titles that are anime (exact title match on AniList), and ranks them by **worldwide points**: every country's list gives #1 = 10 points … #10 = 1, added up over all ~90 countries, so both reach and rank count. An anime that makes Netflix's official global list gets a 🌍 badge with its global rank and views, and goes to the top. Most weeks have **2–6 anime**; a week with none is skipped. With `TMDB_API_KEY` set, live-action titles get a "Live-action" label and their own poster. Data files are kept in `database/netflix/` (~35 MB).

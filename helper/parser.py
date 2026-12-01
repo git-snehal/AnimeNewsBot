@@ -64,6 +64,14 @@ def extract_youtube_url(raw: str):
     return f"https://www.youtube.com/watch?v={m.group(1)}" if m else None
 
 
+def youtube_id(url: str):
+    """The 11-character video id of a YouTube link, or None. Two posts with different ids are different videos."""
+    if not url:
+        return None
+    m = _YT_RE.search(html.unescape(url))
+    return m.group(1) if m else None
+
+
 # --------------------------------------------------------------------------- news type
 MEDIA_KINDS = {"trailer", "teaser", "pv"}
 KIND_NAME = {"trailer": "Trailer", "teaser": "Teaser", "pv": "PV"}
@@ -72,14 +80,25 @@ KIND_LABEL = {
     "season": "New Season Announced",
     "date": "Premiere Date Revealed",
     "cast": "Cast Revealed",
+    "announce": "Anime Announced",
+    "game": "Game News",
+    "merch": "Merch & Collab",
 }
 _KIND_DEFS = [
     ("trailer", re.compile(r"\btrailers?\b", re.I)),
     ("teaser", re.compile(r"\bteasers?\b", re.I)),
     ("pv", re.compile(
         r"\bPVs?\b|\bpromo(?:tional)?\s+(?:video|clip)s?\b"
+        r"|\b(?:new|first|second|third|main|teaser|character|special|final|\d+(?:st|nd|rd|th))\s+promos?\b"
         r"|\b(?:new|first|1st|2nd|3rd|second|third|main|short|latest)\s+videos?\b(?!\s+games?)"
         r"|\bin\s+(?:a\s+|the\s+)?(?:new\s+|main\s+)?videos?\b(?!\s+games?)", re.I)),
+    # "Umineko When They Cry Gets New Anime Project", "Killer Shark in Another World Anime Adaptation Announced":
+    # same type as the Japanese sites' アニメ化決定, so the two are recognised as one story
+    ("announce", re.compile(
+        r"\b(?:gets?|receives?|getting|lands?)\s+(?:an?\s+)?(?:new\s+)?(?:tv\s+)?(?:'?light'?\s+)?anime"
+        r"(?:\s+(?:adaptation|series|project))?\s*(?:$|,|;|:|\b(?:adaptation|project|series|starting|in|for|this|next))"
+        r"|\banime\s+(?:adaptation|project)\s+(?:is\s+)?(?:announced|confirmed|revealed|green-?lit)\b"
+        r"|\b(?:receives?|gets?)\s+(?:a\s+)?(?:tv\s+)?anime\s+adaptation\b", re.I)),
     ("visual", re.compile(r"\b(?:key|new|main|teaser|character|story)\s+visuals?\b|\bvisuals?\s+(?:for|of)\b|\bposter\b", re.I)),
     (
         "season",
@@ -107,9 +126,36 @@ _SEASON_NEWS = re.compile(
     r"|renewed|green-?lit|streams?|launches?)\b", re.I)
 
 
+# Episode previews: "Black Clover Season 2 Episode 9 Story & Preview Stills Released", "... Reveals Episode 9 Synopsis
+# and Preview Images", "First Look at Black Clover Season 2 Episode 10". Checked before the trailer kinds because
+# "Synopsis and Teaser Cuts" is a set of stills, not a teaser video.
+_EP_NUM = r"(?:episode|ep\.?)\s*#?(\d{1,4})\b"
+_PREVIEW_WORDS = (r"previews?|preview\s+(?:images?|stills|cuts|photos)|stills|synopsis|teaser\s+(?:cuts|images|stills)"
+                  r"|scene\s+(?:cuts|stills)|(?:first|new)\s+look|sneak\s+peek|先行カット|場面カット")
+_PREVIEW = re.compile(
+    rf"\b{_EP_NUM}[^|]{{0,80}}?(?:\b(?:{_PREVIEW_WORDS}))"
+    rf"|(?:\b(?:{_PREVIEW_WORDS}))\b[^|]{{0,60}}?\b{_EP_NUM}", re.I)
+_PREVIEW_NOT = re.compile(r"\b(?:release\s+date|where\s+to\s+watch|recap|review(?:ed)?|explained|spoilers?|reactions?)\b",
+                          re.I)
+
+
+def preview_episode(title: str):
+    """(episode, season) when the headline announces an episode's preview stills / synopsis, else None."""
+    if _PREVIEW_NOT.search(title or ""):
+        return None
+    m = _PREVIEW.search(title or "")
+    if not m:
+        return None
+    ep = int(m.group(1) or m.group(2))
+    s = re.search(r"\bseason\s+(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\s+season\b", title, re.I)
+    return ep, (int(s.group(1) or s.group(2)) if s else None)
+
+
 def detect_kind(title: str, body: str = "", has_video: bool = False):
     """News type, decided by the HEADLINE only. An article whose headline is about a release date stays a
     release-date post even when its text mentions a trailer (that video is still attached, see video_hint)."""
+    if preview_episode(title):
+        return "preview"
     for key, rx in _KIND_DEFS:
         if rx.search(title):
             if key not in MEDIA_KINDS and _NOT_NEWS_TYPE.search(title):
@@ -180,6 +226,31 @@ def youtube_show(title: str):
     return show if 2 <= len(show) <= 100 else None
 
 
+_KIND_TAIL = re.compile(
+    r"^(.+?)\s+(?:(?:official|main|new|final|announcement|character|teaser|english|eng|sub|dub|\d+(?:st|nd|rd|th))\s+)*"
+    r"(?:trailers?|teasers?|pvs?)\b.*$", re.I)
+_NOT_SUBTITLE = re.compile(
+    r"^(?:season\s+\d+|part\s+\d+|cour\s+\d+|\d+(?:st|nd|rd|th)\s+season|the\s+movie|movie|film|tv\s+anime|anime"
+    r"|official|main|new|final|character|teaser|english|eng|sub|dub|\d+)$", re.I)
+
+
+def youtube_subtitle(title: str, show: str):
+    """The part that tells one video of an anthology / franchise from another:
+    'GROTESQQQUE | A(E)LIENS OFFICIAL TRAILER' -> 'A(E)LIENS'. None for 'SAKAMOTO DAYS Season 2 | Official Trailer'."""
+    if not title or not show:
+        return None
+    segs = [s.strip() for s in re.split(r"\s*[|｜]\s*", title) if s.strip()]
+    if len(segs) < 2 or show.lower() not in segs[0].lower():
+        return None
+    m = _KIND_TAIL.match(segs[1])
+    if not m:
+        return None
+    sub = m.group(1).strip(" :-–—,;()")
+    if not sub or _NOT_SUBTITLE.match(sub) or sub.lower() == show.lower() or len(sub) > 60:
+        return None
+    return sub
+
+
 def clean_youtube_description(text: str) -> str:
     """First paragraph of a video description, minus links, hashtags, social plugs and copyright lines."""
     keep = []
@@ -215,6 +286,9 @@ _MOD_WORDS = {
     "original", "series", "web", "novel", "novels", "light", "webtoon", "live-action", "part", "cour", "visual",
     "key", "special", "theatrical", "full", "latest", "first",
 }
+# "Golden Kamuy Live-Action Drama Karafuto Pursuit Arc" -> "Golden Kamuy Karafuto Pursuit Arc": the format words in
+# the middle of a name make the YouTube search miss. The franchise name before them is kept as an extra search name.
+_LIVE_ACTION_MID = re.compile(r"\s+live[- ]action(?:\s+(?:drama|series|film|movie|tv\s+series))?(?=\s|$)", re.I)
 _LEAD_STRIP = {"new", "live-action", "exclusive:", "exclusive", "interview:"}
 # companies / platforms that are the *subject of the sentence*, not the show
 _NOT_A_SHOW = {
@@ -261,17 +335,51 @@ def extract_show(title: str):
         tokens = re.split(r"\s+(?:Ahead|After|Before|As|With|In|On|At)\s+", fm.group(1))[0].split()
     else:
         tokens = title[: m.start()].split()
+    return _clean_show(tokens)
+
+
+def _clean_show(tokens: list):
+    """Leading 'New' / 'Live-Action', trailing 'Anime Season 2', quotes and mid-name 'Live-Action Drama' removed."""
     while len(tokens) > 1 and tokens[0].lower() in _LEAD_STRIP:
         tokens.pop(0)
+    show = _LIVE_ACTION_MID.sub("", " ".join(tokens))
+    tokens = show.split()
     while len(tokens) > 1 and _is_modifier(tokens[-1], tokens[-2]):
         tokens.pop()
     show = " ".join(tokens).strip(" :-–—,;")
     if show[:1] in "'\"‘“" and show[-1:] in "'\"’”":
-        show = show[1:-1].strip()
+        # MyAnimeList style: "'Boukyaku Battery 2nd Season' Reveals ..." -> strip the quotes, then the season words
+        tokens = show[1:-1].split()
+        while len(tokens) > 1 and _is_modifier(tokens[-1], tokens[-2]):
+            tokens.pop()
+        show = " ".join(tokens)
     show = show.strip(" :-–—,;")
     if not (2 <= len(show) <= 100) or show.lower() in _NOT_A_SHOW:
         return None
     return show
+
+
+_LOOK_LEAD = re.compile(r"^(?:(?:the|a)\s+)?(?:first|new|another)\s+look\s+at\s+(?:the\s+)?", re.I)
+
+
+def preview_show(title: str):
+    """Show name of an episode-preview headline: what comes before 'Episode N', minus a trailing headline verb.
+    'The Debt Repayment Magic Anime Reveals Episode 9 Synopsis' -> 'The Debt Repayment Magic'."""
+    m = re.search(_EP_NUM, title, re.I)
+    before = title[: m.start()] if m else ""
+    before = re.split(r"[!?]+\s+", before)[-1]   # "Black Bulls Come to Rescue Yami! Black Clover Episode 179 ..."
+    before = _LOOK_LEAD.sub("", before).strip(" :-–—,;'\"‘’“”")
+    before = re.sub(r"\s+(?:of|for|in|from)$", "", before, flags=re.I)
+    tokens = before.split()
+    while tokens and _VERB_RE.match(" " + tokens[-1]) and len(tokens) > 1:
+        tokens.pop()
+    return _clean_show(tokens) if tokens else extract_show(title)
+
+
+def franchise_name(title: str):
+    """'Golden Kamuy' from 'Golden Kamuy Live-Action Drama ...': an extra name for the YouTube search."""
+    m = re.search(r"^(.{3,60}?)\s+live[- ]action\b", title or "", re.I)
+    return m.group(1).strip(" :-–—,;'\"") if m else None
 
 
 # --------------------------------------------------------------------------- date
@@ -397,6 +505,50 @@ def _also_announced(title: str, date) -> str:
     return ""
 
 
+_CR_FOOTER = re.compile(r"\bCrunchyroll\s+(?:also\s+|currently\s+)?(?:streams|is\s+streaming)\b.*$", re.I | re.S)
+_DATE_HEADLINE = re.compile(
+    r"\b(?:releases?|release\s+date|premieres?|debuts?|launch(?:es)?|airs?|airing|broadcasts?|starts?|begins?|returns?"
+    r"|opens?|delay(?:s|ed)?|postpone[sd]?|arrives?|coming|due|set\s+for|dates?|schedule[sd]?|20\d\d"
+    r"|january|february|march|april|may|june|july|august|september|october|november|december"
+    r"|spring|summer|fall|autumn|winter)\b", re.I)
+_PLATFORM_HEADLINE = re.compile(r"\b(?:streams?|streaming|premieres?|debuts?|airs?|licens(?:es|ed)|dubs?|simulcasts?)\b",
+                                re.I)
+
+
+# --------------------------------------------------------------------------- is it anime at all?
+# General entertainment sites (ComicBook.com) file Hollywood animation under "anime". Those are skipped when the
+# article names a Western studio and no Japanese / Chinese / Korean production side, or doesn't mention anime,
+# manga or a related format anywhere.
+_WESTERN_STUDIO = re.compile(
+    r"\b(?:Warner\s+Bros\.?(?:\s+Pictures)?(?:\s+Animation)?|Pixar|DreamWorks|Illumination|Sony\s+Pictures\s+Animation"
+    r"|Walt\s+Disney\s+(?:Animation|Pictures)|Disney\s+Animation|Lucasfilm|Marvel\s+(?:Studios|Animation)|DC\s+Studios"
+    r"|New\s+Line(?:\s+Cinema)?|Paramount(?:\s+Pictures|\s+Animation)?|Universal\s+Pictures|Nickelodeon"
+    r"|Cartoon\s+Network|Adult\s+Swim|Skydance|Lionsgate|Legendary\s+(?:Pictures|Entertainment)|Amblin"
+    r"|20th\s+Century|Columbia\s+Pictures|Netflix\s+Animation\s+Studios|Titmouse|Laika|Aardman)\b", re.I)
+_ANIME_WORDS = re.compile(
+    r"\b(?:anime|manga|mangaka|light\s+novels?|visual\s+novel|donghua|manhua|manhwa|webtoons?|sh[oō]nen|shojo"
+    r"|seinen|isekai|seiyuu|otaku)\b", re.I)
+# Who makes / publishes / airs it: a Hollywood article can say "anime" in passing, but it won't name these.
+_EAST_PRODUCTION = re.compile(
+    r"\b(?:TV\s+Tokyo|Tokyo\s+MX|Fuji\s+TV|Nippon\s+TV|TBS|NHK|MBS|AT-X|Toho|Toei|Sunrise|Bones|MAPPA|ufotable"
+    r"|Kyoto\s+Animation|Madhouse|Production\s+I\.?G|Wit\s+Studio|CloverWorks|A-1\s+Pictures|Pierrot|Shaft|Trigger"
+    r"|Science\s+SARU|Ghibli|OLM|J\.C\.\s*Staff|Lerche|Doga\s+Kobo|P\.A\.\s*Works|David\s+Production|Polygon\s+Pictures"
+    r"|Bandai\s+Namco|TMS\s+Entertainment|Studio\s+Deen|Liden\s+Films|Shueisha|Kodansha|Shogakukan|Kadokawa"
+    r"|Square\s+Enix|Aniplex|Shonen\s+Jump|Weekly\s+Sh[oō]nen|Crunchyroll|Bilibili|Tencent|Haoliners|Kakao|Naver"
+    r"|Gundam|Pok[eé]mon|Godzilla)\b", re.I)
+
+
+def not_anime(title: str, body: str):
+    """Why an article from a general entertainment site isn't anime news (None = it is)."""
+    text = f"{title}. {body}"
+    if not (_ANIME_WORDS.search(text) or _EAST_PRODUCTION.search(text)):
+        return "no anime / manga mention"
+    western = _WESTERN_STUDIO.search(text)
+    if western and not _EAST_PRODUCTION.search(text):
+        return f"Western production ({western.group(0)})"
+    return None
+
+
 # --------------------------------------------------------------------------- put it together
 def enrich(article: dict, title: str, body: str) -> dict:
     title = clean_text(title)
@@ -406,14 +558,20 @@ def enrich(article: dict, title: str, body: str) -> dict:
     if from_youtube and kind not in MEDIA_KINDS:
         kind = yt_kind(article.get("title", "") + " " + title)
 
-    facts = f"{title}. {body}"
+    # "Crunchyroll streams the X TV anime, and describes the story as follows: ..." is Crunchyroll's footer under
+    # every article (even live-action ones): it must not become the post's platform or date.
+    facts = _CR_FOOTER.sub("", f"{title}. {body}")
     date = extract_date(facts, article.get("published"))
     if kind == "season" and date and re.search(r"\b(?:premieres?|debuts?|release date|airs?)\b", title, re.I):
         kind = "date"  # "Season 2 Anime Premieres on January 9": the date is the news
     if kind == "date" and not date:
         kind = None  # a "premiere date" label without a date would be a lie
 
-    if kind in MEDIA_KINDS:
+    episode = preview_episode(title) if kind == "preview" else None
+    if kind == "preview":
+        ep, season = episode
+        label = (f"Season {season} · " if season else "") + f"Episode {ep} Preview"
+    elif kind in MEDIA_KINDS:
         official = from_youtube or re.search(r"\bofficial\b", f"{title} {body[:400]}", re.I)
         label = f"{'Official ' if official else ''}{KIND_NAME[kind]} Released"
         also = _also_announced(title, date)
@@ -423,12 +581,28 @@ def enrich(article: dict, title: str, body: str) -> dict:
         label = "Release Date Revealed"
     else:
         label = KIND_LABEL.get(kind)
-    hint = None if kind in MEDIA_KINDS else video_hint(body, bool(youtube))
+    hint = None if kind in MEDIA_KINDS or kind == "preview" else video_hint(body, bool(youtube))
 
     platform, studio = extract_platform(facts), extract_studio(facts)
-    show = youtube_show(title) if from_youtube else extract_show(title)
+    if kind is None:
+        # plain news ("Creator Breaks Silence on Manga Finale"): a date or platform from deep in the article is
+        # usually about something else (the anime's next season), so only show them when the headline is about that
+        if not _DATE_HEADLINE.search(title):
+            date = None
+        if not (_PLATFORM_HEADLINE.search(title) or (platform and platform.lower() in title.lower())):
+            platform = None
+    if from_youtube:
+        show = youtube_show(title)
+    elif kind == "preview":
+        show = preview_show(title)
+    else:
+        show = extract_show(title)
+    subtitle = youtube_subtitle(title, show) if from_youtube else None
     title_words = story.tokens(title, drop_generic=True)
     tok = story.tokens(show) if show else title_words
+    # one story per episode: "Black Clover Episode 9 preview" and "Episode 10 preview" are different news
+    story_extra = [f"ep{episode[0]}"] if episode else []
+    tok = list(tok) + story_extra
     sentences = split_sentences(body)
     if sentences and sentences[0].strip().lower() == title.strip().lower():
         sentences = sentences[1:]
@@ -440,6 +614,10 @@ def enrich(article: dict, title: str, body: str) -> dict:
         "is_media": kind in MEDIA_KINDS,
         "video_hint": hint,             # not a trailer post, but attach this kind of video when one is found
         "show": show,
+        "subtitle": subtitle,           # 'A(E)LIENS' of 'GROTESQQQUE | A(E)LIENS OFFICIAL TRAILER', shown in the header
+        "story_extra": story_extra,     # kept when the show name is replaced by AniList's
+        "episode": episode[0] if episode else None,
+        "franchise": franchise_name(title),
         "story_tokens": " ".join(sorted(tok)),
         "title_tokens": " ".join(sorted(title_words)),
         "search_name": show or " ".join(title_words[:6]) or None,

@@ -19,6 +19,12 @@ from config import (
     PIN_TRAILERS,
     PORTRAIT_IMAGES,
     POLL_INTERVAL,
+    MERCH_MIN_POPULARITY,
+    MERCH_PER_DAY,
+    MERCH_POSTS,
+    PREVIEW_COLLAGE,
+    PREVIEW_POSTS,
+    TZ,
     POST_DELAY,
     RSS_FEEDS,
     SEED_ON_FIRST_RUN,
@@ -26,13 +32,14 @@ from config import (
     SILENT_REGULAR_NEWS,
     YT_SEARCH_FALLBACK,
 )
-from helper import anilist
+from helper import anilist, jpnews
 from helper.downloader import cleanup, download_trailer_verbose, explain, search_trailer
 from helper.fetcher import fetch_new_articles, get_page
 from helper.formatter import build_post
 from helper.pagevideo import fetch_page_info
-from helper.parser import KIND_NAME, clean_text, enrich
-from helper.publish import fetch_bytes, flood_safe, keyboard
+from helper.parser import KIND_LABEL, KIND_NAME, MEDIA_KINDS, clean_text, enrich, not_anime, youtube_id
+from helper.publish import _is_image, fetch_bytes, flood_safe, keyboard
+from helper.samevideo import same_trailer
 from helper.state import state
 from helper.story import kinds_compatible, same_news, same_story, tokens as story_tokens
 from helper.translator import translate_if_needed
@@ -42,12 +49,21 @@ _failures = defaultdict(int)
 
 
 # ------------------------------------------------------------------ preparing
-async def _prepare(article: dict, client=None) -> dict:
+async def _prepare(article: dict, client=None, fetch_body: bool = True) -> dict:
+    rules0 = RSS_FEEDS.get(article["source"])
+    if fetch_body and client and isinstance(rules0, dict) and rules0.get("html_list") and not article.get("body_html"):
+        # list-page sources have no text: the article page's summary and pictures (kept for the post, no 2nd fetch)
+        info = await fetch_page_info(client, article["link"])
+        text = re.sub(r"^\s*[【\[][^】\]]{1,20}[】\]]\s*", "", info.get("text") or "")   # "【アニメイトタイムズ】..."
+        article = {**article, "page": info, "body_html": text,
+                   "image_url": article.get("image_url") or info.get("image")}
     title = await asyncio.to_thread(translate_if_needed, clean_text(article["title"]))
     body = await asyncio.to_thread(translate_if_needed, clean_text(article["body_html"]))
     a = enrich(article, title, body)
     rules = RSS_FEEDS.get(article["source"])
     a["plain_header"] = bool(isinstance(rules, dict) and rules.get("plain_headers"))
+    if isinstance(rules, dict) and rules.get("japanese"):
+        return await _prepare_japanese(a, article["title"], client)
     if a.get("youtube_feed"):
         # Japanese uploads: 『Show』 ... use the show's official English name (AniList), else translate the name alone
         m = re.search(r"[『「]([^』」]{2,80})[』」]", article["title"])
@@ -77,17 +93,86 @@ async def _prepare(article: dict, client=None) -> dict:
     return a
 
 
+async def _find_native(client, native: str):
+    """The AniList entry for a Japanese show name, also when the site writes it a little differently:
+    'とある暗部の少女共棲(アイテム)' (AniList: without the reading in brackets) or
+    'スティール・ボール・ラン ジョジョの奇妙な冒険' (AniList: the two parts the other way round)."""
+    media = await anilist.find_by_native(client, native)
+    if media:
+        return media
+    bare = re.sub(r"[（(][^）)]*[）)]", "", native).strip()
+    if bare and bare != native:
+        media = await anilist.find_by_native(client, bare)
+        if media:
+            return media
+    parts = [p for p in re.split(r"[\s　]+", bare or native) if len(p) >= 2]
+    if len(parts) < 2:
+        return None
+    try:
+        hits = await anilist.search(client, bare or native)
+    except Exception:
+        return None
+    for h in hits:
+        have = re.sub(r"[\s　]+", "", (h.get("title") or {}).get("native") or "")
+        if have and all(p in have for p in parts):
+            return h
+    return None
+
+
+_JP_LABEL = {"trailer": "Trailer Released", "teaser": "Teaser Released", "pv": "PV Released"}
+
+
+async def _prepare_japanese(a: dict, jp_title: str, client) -> dict:
+    """A Japanese article: the news type, episode and show come from the JAPANESE headline (helper/jpnews.py), the
+    show's English name from AniList, the rest of the text is translated."""
+    kind, _ = jpnews.classify(jp_title)
+    ep, season = jpnews.episode(jp_title), jpnews.season(jp_title)
+    a["jp_title"] = jp_title
+    a["kind"], a["is_media"], a["video_hint"] = kind, kind in MEDIA_KINDS, None
+    a["subtitle"], a["franchise"] = None, None
+    a["episode"] = ep if kind == "preview" else None
+    a["story_extra"] = [f"ep{ep}"] if kind == "preview" and ep else []
+    if kind == "preview":
+        a["label"] = (f"Season {season} · " if season else "") + f"Episode {ep} Preview"
+    elif kind in MEDIA_KINDS:
+        a["label"] = ("Official " if "公式" in jp_title else "") + _JP_LABEL[kind]
+    elif kind == "date" and not a.get("date"):
+        a["label"] = "Release Announced"   # 2027年秋に公開決定: a release without an exact date
+    else:
+        a["label"] = KIND_LABEL.get(kind)
+    if kind is None:
+        a["date"] = a["platform"] = None   # same rule as English plain news
+        a["info"] = [x for x in (a.get("studio"),) if x]
+
+    native = jpnews.native_show(jp_title)
+    media = await _find_native(client, native) if (native and client) else None
+    if media:
+        _set_show(a, anilist.preferred_name(media, SHOW_NAME_STYLE), media)
+    elif native:
+        name = await asyncio.to_thread(translate_if_needed, native)
+        _set_show(a, (name or native).strip(" '\"“”「」『』"))
+    a["popularity"] = (media or {}).get("popularity") or 0
+    a["search_name"] = a.get("show")
+    return a
+
+
 def _set_show(a: dict, name: str, media: dict = None):
     """`name` is what the post shows. Matching (same story from another site) uses AniList's romaji title when the
     show is known, so every way of writing the name gives the same story key."""
     a["show"] = name
     canonical = anilist.preferred_name(media, "romaji") if media else name
-    a["story_tokens"] = " ".join(sorted(story_tokens(canonical or name)))
+    a["story_tokens"] = " ".join(sorted(list(story_tokens(canonical or name)) + list(a.get("story_extra") or [])))
     a["search_name"] = name
+
+
+def _vid(a: dict):
+    return youtube_id(a.get("youtube_url"))
 
 
 def _same(a: dict, b: dict) -> bool:
     if a["kind"] and b["kind"]:
+        if a["is_media"] and b["is_media"] and _vid(a) and _vid(b) and _vid(a) != _vid(b):
+            return False  # same show, two different videos: two stories
         return kinds_compatible(a["kind"], b["kind"]) and same_story(a["story_tokens"].split(), b["story_tokens"].split())
     if not a["kind"] and not b["kind"]:
         return same_news(a["title_tokens"].split(), b["title_tokens"].split())
@@ -155,7 +240,10 @@ async def _alt_names(client, a: dict) -> list:
     """All names AniList knows for the show (English, romaji, synonyms) to make the YouTube search match."""
     name = a.get("show") or a.get("search_name")
     media = await anilist.find_show(client, name) if name else None
-    return anilist.names(media) if media else []
+    names = anilist.names(media) if media else []
+    if a.get("franchise") and a["franchise"] not in names:
+        names.append(a["franchise"])   # live-action: "Golden Kamuy" when the full arc name isn't in the video title
+    return names
 
 
 # ------------------------------------------------------------------ sending
@@ -167,6 +255,8 @@ async def _image_file(client: httpx.AsyncClient, url: str):
     """Download the image ourselves, for when Telegram can't fetch the URL (hotlink protection, redirects...)."""
     r = await get_page(client, url, timeout=20)
     ctype = r.headers.get("content-type", "").split(";")[0].strip().lower()
+    if not ctype.startswith("image/") and _is_image(r.content[:16]):
+        ctype = "image/jpeg"   # mislabelled ("binary/octet-stream") but a real picture
     if not ctype.startswith("image/") or len(r.content) > 10 * 1024 * 1024:
         raise ValueError(f"not a usable image ({ctype}, {len(r.content)} bytes)")
     f = io.BytesIO(r.content)
@@ -182,6 +272,8 @@ async def _send(app, client, a: dict, text: str, kb, video):
     attempts = []
     if video:
         attempts.append("video")
+    if a.get("collage"):
+        attempts.append("photo_upload")     # the preview-stills grid we drew: only exists as bytes
     if a.get("image_url"):
         attempts += ["photo", "photo_upload"]
     attempts.append("text")
@@ -196,7 +288,10 @@ async def _send(app, client, a: dict, text: str, kb, video):
             elif mode == "photo":
                 msg = await flood_safe(lambda: app.send_photo(photo=a["image_url"], caption=text, **common))
             elif mode == "photo_upload":
-                if a.get("image_bytes"):
+                if a.get("collage"):
+                    f = io.BytesIO(a.pop("collage"))   # once: if Telegram refuses it, fall back to the normal image
+                    f.name = "preview.jpg"
+                elif a.get("image_bytes"):
                     f = io.BytesIO(a["image_bytes"])
                     f.name = "image.jpg"
                 else:
@@ -221,7 +316,7 @@ def _mark_duplicates(db, group, skip=None):
     for a in group:
         if a is not skip:
             db.add_posted(a["link"], a["title"], source=a["source"], kind=a["kind"], status="duplicate",
-                          story_tokens=a["story_tokens"], title_tokens=a["title_tokens"])
+                          story_tokens=a["story_tokens"], title_tokens=a["title_tokens"], video_id=_vid(a))
 
 
 async def _find_video(client, group: list, notes: list):
@@ -272,7 +367,7 @@ async def _add_video_to_earlier_post(app, db, client, group: list, match: dict) 
             duration=video["duration"], width=video["width"] or 0, height=video["height"] or 0)
         await flood_safe(lambda: app.edit_message_media(
             CHANNEL_ID, match["message_id"], media, reply_markup=_keyboard({"link": match["link"]})))
-        db.mark_video_added(match["id"])
+        db.mark_video_added(match["id"], youtube_id(source["youtube_url"]))
         log.info("TRAILER OK | %s | added to the earlier post (message %s) from %s", group[0]["title_en"],
                  match["message_id"], source.get("video_from"))
         return True
@@ -284,15 +379,117 @@ async def _add_video_to_earlier_post(app, db, client, group: list, match: dict) 
             cleanup(video["path"])
 
 
+async def _which_video(db, group: list, client, match: dict):
+    """A trailer article about a show that already had a trailer posted: find out which video this one is (feed
+    item or article page, no search). A different video is a new story -> None; the same one -> the match."""
+    if not (group[0]["is_media"] and match.get("video_id")) or any(_vid(c) for c in group):
+        return match
+    notes = []
+    for cand in group:
+        await _resolve(cand, client, want_video=True, notes=notes)
+        if cand["youtube_url"]:
+            break
+    vid = next((_vid(c) for c in group if _vid(c)), None)
+    if not vid or vid == match["video_id"]:
+        return match
+    first = group[0]
+    again = db.find_story(first["story_tokens"], first["kind"], first["title_tokens"], vid)
+    if not again:
+        log.info("New video of a show that already had one, posting it: %s", first["title_en"])
+    return again
+
+
+async def _reupload_of(db, group: list, client):
+    """The earlier post whose video is this same trailer uploaded by another channel (Japanese channel vs Aniplex
+    USA, a subbed re-upload...), or None. Only posts of the same show and video type in the last 48h are compared."""
+    vid = next((_vid(c) for c in group if _vid(c)), None)
+    if not vid:
+        return None
+    first = group[0]
+    for row in db.story_videos(first["story_tokens"], first["kind"], vid)[:5]:
+        try:
+            same, why = await same_trailer(client, vid, row["video_id"])
+        except Exception as e:
+            log.info("Same-trailer check failed (%s), treating as a new video", e)
+            return None
+        if same:
+            log.info("Same trailer as the earlier post (%s = %s, %s), skipped: %s", vid, row["video_id"], why,
+                     first["title_en"])
+            return row
+        log.info("Different video of the same show (%s vs %s: %s): %s", vid, row["video_id"], why, first["title_en"])
+    return None
+
+
+async def _download_image(client, url):
+    data = await fetch_bytes(client, url, max_mb=10)
+    if not data:
+        return None
+    try:
+        img = Image.open(io.BytesIO(data))
+        img.load()
+        return img
+    except Exception:
+        return None
+
+
+def _grid(images: list) -> bytes:
+    """2-4 preview stills as one picture: 2x2 grid, big + two small, or two stacked (runs in a thread)."""
+    from PIL import ImageOps
+    gap, bg = 6, (18, 18, 18)
+    n = len(images)
+    if n >= 4:
+        W, H = 1280, 720
+        cw, ch = (W - gap) // 2, (H - gap) // 2
+        boxes = [(0, 0, cw, ch), (cw + gap, 0, cw, ch), (0, ch + gap, cw, ch), (cw + gap, ch + gap, cw, ch)]
+    elif n == 3:
+        W, H = 1280, 720
+        big = (W - gap) * 2 // 3
+        small_w, small_h = W - big - gap, (H - gap) // 2
+        boxes = [(0, 0, big, H), (big + gap, 0, small_w, small_h), (big + gap, small_h + gap, small_w, small_h)]
+    else:
+        W, H = 1280, 720 * 2 + gap
+        boxes = [(0, 0, W, 720), (0, 720 + gap, W, 720)]
+    canvas = Image.new("RGB", (W, H), bg)
+    for img, (x, y, w, h) in zip(images, boxes):
+        canvas.paste(ImageOps.fit(img.convert("RGB"), (w, h), Image.LANCZOS), (x, y))
+    out = io.BytesIO()
+    canvas.save(out, "JPEG", quality=90)
+    return out.getvalue()
+
+
+async def _preview_collage(primary: dict, client):
+    """Episode previews come with several stills: put up to 4 of them in one picture (like a gallery post)."""
+    page = await _page(primary, client)
+    images = []
+    for url in (page.get("images") or [])[:8]:
+        img = await _download_image(client, url)
+        if img is not None and img.width >= 400 and img.width >= img.height:   # stills are landscape
+            images.append(img)
+        if len(images) == 4:
+            break
+    if len(images) < 2:
+        return None
+    return await asyncio.to_thread(_grid, images)
+
+
 async def _process_group(app, db, group: list, client):
     first = group[0]
-    match = db.find_story(first["story_tokens"], first["kind"], first["title_tokens"])
+    match = db.find_story(first["story_tokens"], first["kind"], first["title_tokens"], _vid(first))
+    if match:
+        match = await _which_video(db, group, client, match)
+    if not match and first["is_media"]:
+        match = await _reupload_of(db, group, client)
     if match:
         if (first["is_media"] and DOWNLOAD_TRAILERS and match["status"] == "posted" and not match["has_video"]
                 and match["sent_as"] in ("photo", "photo_upload") and match["message_id"] and match["caption"]):
             await _add_video_to_earlier_post(app, db, client, group, match)
         _mark_duplicates(db, group)
         log.info("Same story already posted, skipped: %s", first["title_en"])
+        return
+    if (first["kind"] == "merch" and MERCH_POSTS == "cap"
+            and db.posted_today("merch", _today_start()) >= MERCH_PER_DAY):
+        db.add_posted(first["link"], first["title"], source=first["source"], kind="merch", status="skipped")
+        log.info("Skipped (merch: today's limit MERCH_PER_DAY=%d reached): %s", MERCH_PER_DAY, first["title_en"])
         return
 
     primary, video, notes = first, None, []
@@ -317,6 +514,23 @@ async def _process_group(app, db, group: list, client):
                 primary = next((c for c in group if c.get("image_url")), first)
         if not video:
             await _resolve(primary, client, want_video=False, notes=notes)
+            page_video = (primary.get("page") or {}).get("video")
+            if (page_video and not want_video and DOWNLOAD_TRAILERS and PAGE_VIDEO_FALLBACK
+                    and primary["kind"] != "preview" and not primary.get("youtube_feed")):
+                # the headline isn't about a video, but the article has one in its text (JJK cast interview): attach it
+                video, err = await download_trailer_verbose(page_video)
+                if video:
+                    primary["youtube_url"] = page_video
+                    log.info("Article video attached (%s): %s", (primary.get("page") or {}).get("where"),
+                             primary["title_en"])
+                else:
+                    log.info("Article video could not be downloaded (%s): %s", (err or "?")[:120], primary["title_en"])
+        if not video and primary["kind"] == "preview" and PREVIEW_COLLAGE and not primary.get("youtube_feed"):
+            try:
+                primary["collage"] = await _preview_collage(primary, client)
+            except Exception as e:
+                log.info("Preview collage failed (%s), using one image: %s", e, primary["title_en"])
+        if not video and not primary.get("collage"):
             if PORTRAIT_IMAGES and not primary.get("youtube_feed"):
                 pick = await _portrait(primary, client)
                 if pick:
@@ -329,7 +543,7 @@ async def _process_group(app, db, group: list, client):
         db.add_posted(
             primary["link"], primary["title"], source=primary["source"], kind=primary["kind"] or "news",
             has_video=(mode == "video"), story_tokens=primary["story_tokens"], title_tokens=primary["title_tokens"],
-            message_id=getattr(msg, "id", None), sent_as=mode, caption=text,
+            message_id=getattr(msg, "id", None), sent_as=mode, caption=text, video_id=_vid(primary),
         )
         _mark_duplicates(db, group, skip=primary)
         log.info("Posted [%s, %s]: %s", primary["kind"] or "news", mode, primary["title_en"])
@@ -363,6 +577,29 @@ async def _process_group(app, db, group: list, client):
 
 
 # ------------------------------------------------------------------ the loop
+def _skip_reason(a: dict):
+    """Articles that are never posted: Hollywood animation filed under 'anime' by general entertainment sites
+    (feeds with "anime_check": True), and episode previews when PREVIEW_POSTS is off."""
+    rules = RSS_FEEDS.get(a["source"])
+    if isinstance(rules, dict) and rules.get("anime_check"):
+        why = not_anime(a["title_en"], clean_text(a.get("body_html", "")))
+        if why:
+            return f"not anime: {why}"
+    if a["kind"] == "preview" and not PREVIEW_POSTS:
+        return "episode preview, PREVIEW_POSTS=false"
+    if a["kind"] == "merch":
+        if MERCH_POSTS == "off":
+            return "merch, MERCH_POSTS=off"
+        if MERCH_POSTS != "on" and (a.get("popularity") or 0) < MERCH_MIN_POPULARITY:
+            return f"merch of a smaller show ({a.get('popularity') or 0:,} AniList users < {MERCH_MIN_POPULARITY:,})"
+    return None
+
+
+def _today_start() -> int:
+    now = datetime.now(TZ)
+    return int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+
+
 async def _sleep_or_wake():
     """Wait for the next poll, or until /fetchnow or /resume wakes the loop."""
     try:
@@ -383,7 +620,7 @@ async def _seed(db, articles: list, client=None) -> list:
             keep.append(article)
             continue
         try:
-            a = await _prepare(article, client)
+            a = await _prepare(article, client, fetch_body=False)   # only marking as seen: no page fetch
             kind, tokens, ttokens = a["kind"], a["story_tokens"], a["title_tokens"]
         except Exception:
             kind, tokens, ttokens = None, None, None
@@ -411,9 +648,16 @@ async def broadcast_news_loop(app, db):
                 prepared = []
                 for article in articles:
                     try:
-                        prepared.append(await _prepare(article, client))
+                        a = await _prepare(article, client)
                     except Exception:
                         log.exception("Could not prepare %s", article["link"])
+                        continue
+                    why = _skip_reason(a)
+                    if why:
+                        db.add_posted(a["link"], a["title"], source=a["source"], kind=a["kind"], status="skipped")
+                        log.info("Skipped (%s): %s", why, a["title_en"])
+                        continue
+                    prepared.append(a)
 
                 for group in group_stories(prepared):
                     if state.paused:  # /pause pressed mid-cycle: leave the rest for after /resume

@@ -10,6 +10,7 @@ Image: og:image / twitter:image.
 """
 import json
 import logging
+import re
 from urllib.parse import urljoin
 
 import httpx
@@ -58,6 +59,9 @@ def _best_src(img) -> str:
     return ""
 
 
+_STILL_ALT = re.compile(r"先行カット|場面カット|カット|ビジュアル|キービジュ|ポスター|\bstills?\b|\bvisual\b|\bscene\b", re.I)
+
+
 def _body_images(soup, base_url, limit=6) -> list:
     """Pictures inside the article body (key visuals, posters), largest version, in page order."""
     scope = None
@@ -65,22 +69,34 @@ def _body_images(soup, base_url, limit=6) -> list:
         scope = soup.select_one(sel)
         if scope:
             break
+    labelled_only = scope is None
     if scope is None:
-        return []
+        # no article container (PASH! PLUS, Animage Plus): only pictures that clearly belong to this article count:
+        # labelled as stills ("先行カット①"), WordPress in-post images, or with the article's number in their address
+        scope = soup
+    ids = [x for x in re.findall(r"\d{4,}", base_url.split("//", 1)[-1].partition("/")[2])]
     out = []
     for img in scope.find_all("img"):
+        if labelled_only and not (_STILL_ALT.search(img.get("alt") or "")
+                                  or "wp-image-" in " ".join(img.get("class") or [])
+                                  or any(f"/{i}/" in _best_src(img) for i in ids)):
+            continue
         src = _best_src(img)
         if not src:
             continue
         url = urljoin(base_url, src)
         low = url.lower()
-        if not low.startswith("http") or low.split("?")[0].endswith((".svg", ".gif")) or any(b in low for b in _BAD_IMG):
+        path = low.split("//", 1)[-1].partition("/")[2]   # not the host: "oricon" contains "icon"
+        if not low.startswith("http") or low.split("?")[0].endswith((".svg", ".gif")) or any(b in path for b in _BAD_IMG):
             continue
         try:
             w, h = int(img.get("width") or 0), int(img.get("height") or 0)
         except ValueError:
             w = h = 0
-        if (w and w < 300) or (h and h < 300):
+        # the width/height attributes are the DISPLAY size; a srcset that offers a big version overrides them
+        big = max([int(x) for x in re.findall(r"\s(\d{3,5})w\b", img.get("srcset") or img.get("data-srcset") or "")]
+                  or [0])
+        if big < 600 and ((w and w < 300) or (h and h < 300)):
             continue
         if url not in out:
             out.append(url)
@@ -135,12 +151,22 @@ def _find_image(soup, base_url):
     return None
 
 
+def _find_text(soup) -> str:
+    """The article's summary (og:description / description), for sites whose list pages have no text."""
+    for key in ("og:description", "description", "twitter:description"):
+        tag = soup.find("meta", attrs={"property": key}) or soup.find("meta", attrs={"name": key})
+        if tag and (tag.get("content") or "").strip():
+            return tag["content"].strip()
+    return ""
+
+
 def parse_page(page: str, base_url: str = ""):
     soup = BeautifulSoup(page, "html.parser")
     image = _find_image(soup, base_url)          # read the meta tags before _find_video trims the article body
+    text = _find_text(soup)
     images = _body_images(soup, base_url)
     video, where = _find_video(soup)
-    return {"video": video, "where": where, "image": image, "images": images}
+    return {"video": video, "where": where, "image": image, "images": images, "text": text}
 
 
 def parse_video_from_html(page: str):
@@ -149,11 +175,85 @@ def parse_video_from_html(page: str):
     return r["video"], r["where"]
 
 
+# ------------------------------------------------------------------ Crunchyroll News
+# crunchyroll.com article pages are built by JavaScript (and refuse servers without WARP), so the HTML has no video
+# and no pictures. The same service that serves the RSS feed also returns each article as JSON, video embed and
+# pictures included, and doesn't block servers.
+CR_STORY_API = "https://cr-news-api-service.prd.crunchyrollsvc.com/v1/en-US/stories"
+_CR_URL = re.compile(r"^https?://(?:www\.)?crunchyroll\.com/(?:[a-z]{2}(?:-[a-z]{2})?/)?news/([^?#]+?)/?(?:[?#].*)?$", re.I)
+_CR_SKIP = {"cardpanel", "article_banner_panel", "banner", "adv"}
+_IMG_EXT = (".jpg", ".jpeg", ".png", ".webp")
+_SIZE = re.compile(r"/(\d{2,5})x(\d{2,5})/")
+
+
+def crunchyroll_slug(url: str):
+    m = _CR_URL.match(url or "")
+    return m.group(1) if m else None
+
+
+def parse_crunchyroll_story(data: dict) -> dict:
+    """{"video", "where", "image", "images"} from the article JSON. The video is only taken from embed blocks
+    (a 'youtube' field), never from links in the text."""
+    content = ((data or {}).get("story") or {}).get("content") or {}
+    found = {"video": None, "images": []}
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("component") in _CR_SKIP:
+                return
+            for key, val in node.items():
+                if isinstance(val, str):
+                    k = key.lower()
+                    if not found["video"] and ("youtube" in k or "embed" in k or k == "video"):
+                        found["video"] = extract_youtube_url(val)
+                    elif k == "filename" and val.startswith("http") and val.lower().split("?")[0].endswith(_IMG_EXT):
+                        m = _SIZE.search(val)
+                        w, h = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+                        if (not m or (min(w, h) >= 300 and w <= 3 * h)) and val not in found["images"]:
+                            found["images"].append(val)   # skips banners (2304x154) and small icons
+                else:
+                    walk(val)
+        elif isinstance(node, list):
+            for x in node:
+                walk(x)
+
+    walk(content.get("body"))
+    thumb = (content.get("thumbnail") or {}).get("filename") or None
+    return {"video": found["video"], "where": "crunchyroll-api" if found["video"] else None,
+            "image": thumb, "images": found["images"][:6]}
+
+
+async def _crunchyroll_info(client: httpx.AsyncClient, page_url: str):
+    """Article info from Crunchyroll's JSON, or None (then the normal page lookup runs, as before)."""
+    slug = crunchyroll_slug(page_url)
+    if not slug:
+        return None
+    try:
+        r = await client.get(CR_STORY_API, params={"slug": slug}, timeout=20,
+                             headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+        if r.status_code != 200:
+            log.info("Crunchyroll API answered HTTP %s for %s, using the page", r.status_code, slug[:80])
+            return None
+        data = r.json()
+        if not ((data or {}).get("story") or {}).get("content"):
+            return None
+        return parse_crunchyroll_story(data)
+    except Exception as e:
+        log.info("Crunchyroll API failed for %s (%s: %s), using the page", slug[:80], type(e).__name__, e)
+        return None
+
+
 async def fetch_page_info(client: httpx.AsyncClient, page_url: str) -> dict:
     from helper.fetcher import HostBlocked, get_page  # late import: keep this module light
 
     host = page_url.split("/")[2] if "//" in page_url else page_url
     empty = {"video": None, "where": None, "image": None, "images": [], "status": ""}
+    info = await _crunchyroll_info(client, page_url)
+    if info:
+        info["status"] = f"crunchyroll api ok, video {'found' if info['video'] else 'none'}"
+        log.info("Page lookup %s -> video: %s (%s) | image: %s | body images: %d", page_url[:90],
+                 info["video"] or "none", info["where"] or "-", "yes" if info["image"] else "no", len(info["images"]))
+        return info
     try:
         r = await get_page(client, page_url)
         info = parse_page(r.text[:MAX_HTML], str(r.url))

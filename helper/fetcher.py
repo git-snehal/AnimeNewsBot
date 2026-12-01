@@ -10,6 +10,8 @@ import httpx
 
 from config import BLOCKED_WORDS, ENTRIES_PER_FEED, PAGE_PROXY, RSS_FEEDS
 from database.db import norm_title
+from helper.jpnews import classify as jp_classify
+from helper.listpages import parse_list
 from helper.parser import clean_youtube_description, is_trailer_video
 from helper.state import state
 
@@ -176,7 +178,8 @@ def feed_urls(value) -> list:
 
 
 def _words(text: str) -> set:
-    return set(re.findall(r"[a-z0-9]+", (text or "").lower()))
+    # \w also keeps Japanese categories ("アニメニュース") as a word; [a-z0-9] alone turned them into nothing
+    return set(re.findall(r"[^\W_]+", (text or "").lower()))
 
 
 def passes_rules(entry, value) -> bool:
@@ -185,6 +188,8 @@ def passes_rules(entry, value) -> bool:
         return True
     if value.get("youtube") and not is_trailer_video(entry.get("title", "")):
         return False
+    if value.get("japanese") and not jp_classify(entry.get("title", ""))[0]:
+        return False   # reactions, VTubers, sports... (helper/jpnews.py): never fetched, translated or posted
     paths = value.get("allow_paths")
     if paths and not any(urlsplit(entry.get("link", "")).path.startswith(p) for p in paths):
         return False
@@ -237,6 +242,31 @@ def _published(entry):
     return datetime(*t[:6], tzinfo=timezone.utc) if t else None
 
 
+async def _fetch_list_page(client: httpx.AsyncClient, name: str, value: dict):
+    """A site without RSS: its latest-articles page, read with the rules in config.py (helper/listpages.py)."""
+    url = feed_urls(value)[0]
+    try:
+        r = await get_page(client, url, timeout=30)
+        entries = await asyncio.to_thread(parse_list, r.text, str(r.url), value["html_list"])
+    except Exception as e:
+        error = f"page not readable ({type(e).__name__}), retrying hourly"
+        entries = None
+    else:
+        error = None if entries else "no articles found on the page (did the site change its layout?), retrying hourly"
+    if error:
+        state.feed_blocked_until[name] = time.time() + BLOCKED_RETRY_SECONDS
+        log.warning("Feed %s failed: %s", name, error)
+        state.feeds[name] = {"ok": False, "entries": 0, "error": error, "url": url, "profile": "page",
+                             "attempts": [], "at": datetime.now(timezone.utc)}
+        return name, []
+    if state.feed_pref.get(name) != (url, "page"):
+        log.info("Feed %s: reading the article list on %s", name, url)
+        state.feed_pref[name] = (url, "page")
+    state.feeds[name] = {"ok": True, "entries": len(entries), "error": "", "url": url, "profile": "page",
+                         "attempts": ["200"], "at": datetime.now(timezone.utc)}
+    return name, entries
+
+
 async def _fetch_feed(client: httpx.AsyncClient, name: str, value, force: bool = False):
     """Try every URL x header profile (the one that worked last time first) until a feed answers.
 
@@ -245,6 +275,8 @@ async def _fetch_feed(client: httpx.AsyncClient, name: str, value, force: bool =
     """
     if not force and time.time() < state.feed_blocked_until.get(name, 0):
         return name, []
+    if isinstance(value, dict) and value.get("html_list"):
+        return await _fetch_list_page(client, name, value)
 
     combos = [(u, i) for u in feed_urls(value) for i in range(len(HEADER_PROFILES))]
     pref = state.feed_pref.get(name)
@@ -253,6 +285,18 @@ async def _fetch_feed(client: httpx.AsyncClient, name: str, value, force: bool =
         combos.insert(0, pref)
 
     attempts, detail, started = [], None, time.monotonic()
+    if isinstance(pref, tuple) and pref[1] == "chrome":
+        try:   # this feed only answered the Chrome-impersonating client last time: start with it
+            r = await _curl_get(pref[0], 45)
+            if r.status_code == 200:
+                parsed = await asyncio.to_thread(feedparser.parse, r.content)
+                if parsed.entries:
+                    state.feeds[name] = {"ok": True, "entries": len(parsed.entries), "error": "", "url": pref[0],
+                                         "profile": "chrome", "attempts": ["chrome 200"],
+                                         "at": datetime.now(timezone.utc)}
+                    return name, parsed.entries
+        except Exception:
+            pass
     for url, idx in combos:
         if time.monotonic() - started > 120:   # a very slow site must not hold up the whole cycle
             attempts.append("gave up after 2 min")
@@ -278,6 +322,30 @@ async def _fetch_feed(client: httpx.AsyncClient, name: str, value, force: bool =
             return name, parsed.entries
         except Exception as e:
             attempts.append(type(e).__name__)
+
+    if attempts and set(attempts) <= {"403", "429", "503"}:
+        # some CDNs (ORICON) refuse Python's TLS fingerprint but answer a Chrome-impersonating client
+        for url in feed_urls(value):
+            try:
+                r = await _curl_get(url, 45)
+            except ImportError:
+                break
+            except Exception as e:
+                attempts.append(f"chrome {type(e).__name__}")
+                continue
+            if r.status_code != 200:
+                attempts.append(f"chrome {r.status_code}")
+                continue
+            parsed = await asyncio.to_thread(feedparser.parse, r.content)
+            if parsed.entries:
+                if state.feed_pref.get(name) != (url, "chrome"):
+                    log.info("Feed %s: using %s (Chrome-impersonating client)", name, url)
+                state.feed_pref[name] = (url, "chrome")
+                state.feed_blocked_until.pop(name, None)
+                state.feeds[name] = {"ok": True, "entries": len(parsed.entries), "error": "", "url": url,
+                                     "profile": "chrome", "attempts": attempts, "at": datetime.now(timezone.utc)}
+                return name, parsed.entries
+        attempts = [a.replace("chrome ", "") for a in attempts]
 
     if attempts and set(attempts) <= {"403", "429", "503"} and PAGE_PROXY:
         for url in feed_urls(value):
@@ -322,7 +390,9 @@ async def fetch_new_articles(client: httpx.AsyncClient, db, limit: int = ENTRIES
     articles, seen_links, seen_titles = [], set(), set()
     for source, entries in results:
         wanted = [e for e in entries if passes_rules(e, RSS_FEEDS.get(source))]
-        for entry in wanted[:limit]:
+        rules = RSS_FEEDS.get(source)
+        per_feed = rules.get("limit", limit) if isinstance(rules, dict) and limit == ENTRIES_PER_FEED else limit
+        for entry in wanted[:per_feed]:
             link, title = entry.get("link"), entry.get("title")
             if not link or not title:
                 continue

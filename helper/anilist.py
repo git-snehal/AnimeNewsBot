@@ -179,11 +179,17 @@ async def find_by_native(client, native: str):
     except Exception as e:
         log.info("AniList lookup failed for %r: %s", native, e)
         return None
+    exact, close = [], []
     for h in hits:
         have = _squash((h.get("title") or {}).get("native"))
-        if have and (have == want or (len(want) >= 4 and (want in have or have in want))):
-            return h
-    return None
+        if have and have == want:
+            exact.append(h)
+        elif have and len(want) >= 4 and (want in have or have in want):
+            close.append(h)
+    # several entries can carry the same name (the 2016 Jump Festa special is also natively 'ブラッククローバー'):
+    # take the main, most popular one
+    pick = exact or close
+    return max(pick, key=lambda h: h.get("popularity") or 0) if pick else None
 
 
 async def exact_title(client, title: str, is_film: bool = None, min_popularity: int = 2000):
