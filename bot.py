@@ -117,6 +117,7 @@ async def panel_cb(client, query):
         if not state.paused:
             state.wake.set()
         toast = "⏸ Posting paused" if state.paused else "▶️ Posting resumed"
+        log.warning("Posting %s by admin %s (panel button)", "PAUSED" if state.paused else "resumed", query.from_user.id)
         key = "menu"
     screen = _screen(key)
     if screen is None:  # menu
@@ -289,6 +290,7 @@ async def fetchnow_cmd(client, message):
 @app.on_message(admin_only & filters.command("pause"))
 async def pause_cmd(client, message):
     state.paused = True
+    log.warning("Posting PAUSED by admin %s (/pause)", message.from_user.id)
     await _reply(message, "⏸ <b>Posting paused</b>\n<i>Nothing is skipped: new articles are posted after /resume.</i>")
 
 
@@ -296,6 +298,7 @@ async def pause_cmd(client, message):
 async def resume_cmd(client, message):
     state.paused = False
     state.wake.set()
+    log.info("Posting resumed by admin %s (/resume)", message.from_user.id)
     await _reply(message, "▶️ <b>Posting resumed</b>\n<i>Checking the feeds now.</i>")
 
 
@@ -351,6 +354,7 @@ async def main():
         for t in tasks:
             with suppress(asyncio.CancelledError):
                 await t
+        db.checkpoint()   # bot.db alone is complete after a stop (no rows left behind in bot.db-wal)
         await app.stop()
 
 

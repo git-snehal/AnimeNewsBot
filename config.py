@@ -92,6 +92,9 @@ FEED_RELAY = (_env("FEED_RELAY", "feedly") or "off").strip().lower()
 # Article pages that refuse this server: read through a reader service ("jina" = r.jina.ai, free) or "off".
 # Some sites (ANN) block that too; those posts then use the show's AniList picture.
 PAGE_RELAY = (_env("PAGE_RELAY", "jina") or "off").strip().lower()
+# Pictures that neither Telegram nor this server may download (ORICON): fetched through an image proxy instead.
+# "duckduckgo" = DuckDuckGo's public image proxy (free, no account) or "off" (those posts get a headline card).
+IMAGE_RELAY = (_env("IMAGE_RELAY", "duckduckgo") or "off").strip().lower()
 
 # ---- Trailers (yt-dlp) ----
 DOWNLOAD_TRAILERS = _bool("DOWNLOAD_TRAILERS", True)
