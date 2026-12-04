@@ -8,10 +8,16 @@ from datetime import datetime, timezone
 import httpx
 from PIL import Image
 from pyrogram.enums import ParseMode
+from pyrogram.errors import MessageIdInvalid, Unauthorized
 from pyrogram.types import InputMediaVideo
 
 from config import (
     CHANNEL_ID,
+    EXTRA_MIN_POPULARITY,
+    EXTRA_PER_DAY,
+    MAX_POSTS_PER_CYCLE,
+    PREVIEW_ALLOW,
+    PREVIEW_MIN_POPULARITY,
     SHOW_NAME_STYLE,
     DOWNLOAD_TRAILERS,
     MAX_RETRIES,
@@ -41,7 +47,8 @@ from helper.parser import KIND_LABEL, KIND_NAME, MEDIA_KINDS, clean_text, enrich
 from helper.publish import _is_image, fetch_bytes, flood_safe, keyboard
 from helper.samevideo import same_trailer
 from helper.state import state
-from helper.story import kinds_compatible, same_news, same_story, tokens as story_tokens
+from database.db import story_view
+from helper.story import related, tokens as story_tokens
 from helper.translator import translate_if_needed
 
 log = logging.getLogger(__name__)
@@ -50,6 +57,41 @@ _failures = defaultdict(int)
 
 # ------------------------------------------------------------------ preparing
 async def _prepare(article: dict, client=None, fetch_body: bool = True) -> dict:
+    a = await _prepare_inner(article, client, fetch_body)
+    return _finish(a)
+
+
+def _finish(a: dict) -> dict:
+    """What later posts from other outlets are compared with (helper/story.related), and the short / AMV flag."""
+    names = list(a.get("show_names") or [])
+    for n in (a.get("show"), a.get("jp_native")):
+        if n and n not in names:
+            names.insert(0, n)
+    a["show_names"] = names
+    raw = a.get("title") if a.get("title") != a.get("title_en") else ""
+    a["match_text"] = (f"{a.get('title_en') or ''} {raw or ''} {a.get('show') or ''} "
+                       f"{clean_text(a.get('body_html') or '')[:1500]}")
+    a["flag"] = _flag(a)
+    a.setdefault("popularity", 0)
+    return a
+
+
+_AMV = re.compile(r"(?<![A-Za-z])(?:MAD|AMV)(?![A-Za-z])|MAD\s*/\s*AMV|ＭＡＤ")
+_SHORT = re.compile(r"\bshort\s+anim(?:e|ation)s?\b|\bmini\s+anime\b|\bchibi\s+anime\b|#shorts\b|ショートアニメ|ミニアニメ", re.I)
+
+
+def _flag(a: dict):
+    """'amv' for MAD / AMV edits, 'short' for YouTube Shorts and short / mini anime: posted only for popular shows,
+    a few a day (EXTRA_MIN_POPULARITY, EXTRA_PER_DAY)."""
+    text = f"{a.get('title') or ''} {a.get('title_en') or ''}"
+    if _AMV.search(text):
+        return "amv"
+    if "/shorts/" in (a.get("link") or "") or "/shorts/" in (a.get("youtube_url") or "") or _SHORT.search(text):
+        return "short"
+    return None
+
+
+async def _prepare_inner(article: dict, client=None, fetch_body: bool = True) -> dict:
     rules0 = RSS_FEEDS.get(article["source"])
     if fetch_body and client and isinstance(rules0, dict) and rules0.get("html_list") and not article.get("body_html"):
         # list-page sources have no text: the article page's summary and pictures (kept for the post, no 2nd fetch)
@@ -90,6 +132,10 @@ async def _prepare(article: dict, client=None, fetch_body: bool = True) -> dict:
             if name and anilist.norm(name) != anilist.norm(a["show"]):
                 log.info("Show name %r -> %r (AniList)", a["show"], name)
             _set_show(a, name or a["show"], media)
+        elif a["kind"] == "preview" or _flag(a):
+            media = await anilist.find_show(client, a["show"])   # only for the popularity check
+            if media:
+                a["popularity"] = media.get("popularity") or 0
     return a
 
 
@@ -145,6 +191,7 @@ async def _prepare_japanese(a: dict, jp_title: str, client) -> dict:
         a["info"] = [x for x in (a.get("studio"),) if x]
 
     native = jpnews.native_show(jp_title)
+    a["jp_native"] = native
     media = await _find_native(client, native) if (native and client) else None
     if media:
         _set_show(a, anilist.preferred_name(media, SHOW_NAME_STYLE), media)
@@ -163,20 +210,33 @@ def _set_show(a: dict, name: str, media: dict = None):
     canonical = anilist.preferred_name(media, "romaji") if media else name
     a["story_tokens"] = " ".join(sorted(list(story_tokens(canonical or name)) + list(a.get("story_extra") or [])))
     a["search_name"] = name
+    names = [name]
+    if media:
+        for n in anilist.names(media):
+            # 'Seraph of the End: Vampire Reign' is written 'Seraph of the End' by most sites
+            for v in (n, re.split(r"\s*[:：]\s*|\s+[-–—]\s+", n)[0]):
+                if v not in names and len(v.split()) >= (1 if v == n else 2):
+                    names.append(v)
+        native = (media.get("title") or {}).get("native")
+        if native:
+            names.append(native)
+        a["popularity"] = max(a.get("popularity") or 0, media.get("popularity") or 0)
+        a["anilist_id"] = media.get("id")
+        a["cover"] = media.get("bannerImage") or ((media.get("coverImage") or {}).get("extraLarge"))
+    a["show_names"] = names
 
 
 def _vid(a: dict):
     return youtube_id(a.get("youtube_url"))
 
 
+def _hours(a: dict, b: dict) -> float:
+    pa, pb = a.get("published"), b.get("published")
+    return abs((pa - pb).total_seconds()) / 3600 if pa and pb else 0.0
+
+
 def _same(a: dict, b: dict) -> bool:
-    if a["kind"] and b["kind"]:
-        if a["is_media"] and b["is_media"] and _vid(a) and _vid(b) and _vid(a) != _vid(b):
-            return False  # same show, two different videos: two stories
-        return kinds_compatible(a["kind"], b["kind"]) and same_story(a["story_tokens"].split(), b["story_tokens"].split())
-    if not a["kind"] and not b["kind"]:
-        return same_news(a["title_tokens"].split(), b["title_tokens"].split())
-    return False
+    return related(story_view(a, _vid(a)), story_view(b, _vid(b)), _hours(a, b))
 
 
 def group_stories(prepared: list) -> list:
@@ -305,6 +365,8 @@ async def _send(app, client, a: dict, text: str, kb, video):
             else:
                 msg = await flood_safe(lambda: app.send_message(text=text, disable_web_page_preview=True, **common))
             return msg, mode
+        except Unauthorized:
+            raise   # the bot's login is gone: no other way of sending will work either
         except Exception as e:
             last_error = e
             log.warning("Sending as %s failed (%s), trying next option", mode, e)
@@ -316,7 +378,7 @@ def _mark_duplicates(db, group, skip=None):
     for a in group:
         if a is not skip:
             db.add_posted(a["link"], a["title"], source=a["source"], kind=a["kind"], status="duplicate",
-                          story_tokens=a["story_tokens"], title_tokens=a["title_tokens"], video_id=_vid(a))
+                          story_tokens=a["story_tokens"], title_tokens=a["title_tokens"], video_id=_vid(a), article=a)
 
 
 async def _find_video(client, group: list, notes: list):
@@ -371,6 +433,11 @@ async def _add_video_to_earlier_post(app, db, client, group: list, match: dict) 
         log.info("TRAILER OK | %s | added to the earlier post (message %s) from %s", group[0]["title_en"],
                  match["message_id"], source.get("video_from"))
         return True
+    except Unauthorized:
+        raise
+    except MessageIdInvalid:
+        log.info("The earlier post (message %s) was deleted from the channel: video not added", match["message_id"])
+        return False
     except Exception:
         log.exception("Could not add the video to the earlier post")
         return False
@@ -393,7 +460,7 @@ async def _which_video(db, group: list, client, match: dict):
     if not vid or vid == match["video_id"]:
         return match
     first = group[0]
-    again = db.find_story(first["story_tokens"], first["kind"], first["title_tokens"], vid)
+    again = db.find_story(first, vid)
     if not again:
         log.info("New video of a show that already had one, posting it: %s", first["title_en"])
     return again
@@ -474,7 +541,7 @@ async def _preview_collage(primary: dict, client):
 
 async def _process_group(app, db, group: list, client):
     first = group[0]
-    match = db.find_story(first["story_tokens"], first["kind"], first["title_tokens"], _vid(first))
+    match = db.find_story(first, _vid(first))
     if match:
         match = await _which_video(db, group, client, match)
     if not match and first["is_media"]:
@@ -485,12 +552,17 @@ async def _process_group(app, db, group: list, client):
             await _add_video_to_earlier_post(app, db, client, group, match)
         _mark_duplicates(db, group)
         log.info("Same story already posted, skipped: %s", first["title_en"])
-        return
+        return False
     if (first["kind"] == "merch" and MERCH_POSTS == "cap"
             and db.posted_today("merch", _today_start()) >= MERCH_PER_DAY):
         db.add_posted(first["link"], first["title"], source=first["source"], kind="merch", status="skipped")
         log.info("Skipped (merch: today's limit MERCH_PER_DAY=%d reached): %s", MERCH_PER_DAY, first["title_en"])
-        return
+        return False
+    if first.get("flag") and db.flagged_today(first["flag"], _today_start()) >= EXTRA_PER_DAY:
+        db.add_posted(first["link"], first["title"], source=first["source"], kind=first["kind"], status="skipped")
+        log.info("Skipped (%s: today's limit EXTRA_PER_DAY=%d reached): %s", first["flag"], EXTRA_PER_DAY,
+                 first["title_en"])
+        return False
 
     primary, video, notes = first, None, []
     try:
@@ -537,13 +609,16 @@ async def _process_group(app, db, group: list, client):
                     primary["image_url"], primary["image_bytes"] = pick
         if not primary.get("image_url"):
             primary["image_url"] = next((c["image_url"] for c in group if c.get("image_url")), None)
+        if not primary.get("image_url"):
+            # the site blocks us (ANN article pages): the show's AniList banner / poster instead of a text-only post
+            primary["image_url"] = next((c["cover"] for c in group if c.get("cover")), None)
 
         text = build_post(primary)
         msg, mode = await _send(app, client, primary, text, _keyboard(primary), video)
         db.add_posted(
             primary["link"], primary["title"], source=primary["source"], kind=primary["kind"] or "news",
             has_video=(mode == "video"), story_tokens=primary["story_tokens"], title_tokens=primary["title_tokens"],
-            message_id=getattr(msg, "id", None), sent_as=mode, caption=text, video_id=_vid(primary),
+            message_id=getattr(msg, "id", None), sent_as=mode, caption=text, video_id=_vid(primary), article=primary,
         )
         _mark_duplicates(db, group, skip=primary)
         log.info("Posted [%s, %s]: %s", primary["kind"] or "news", mode, primary["title_en"])
@@ -564,6 +639,9 @@ async def _process_group(app, db, group: list, client):
                 log.warning("Pin failed: %s", e)
 
         await asyncio.sleep(POST_DELAY)
+        return True
+    except Unauthorized:
+        raise
     except Exception:
         _failures[primary["link"]] += 1
         log.exception("Failed to post %s (attempt %d/%d)", primary["link"], _failures[primary["link"]], MAX_RETRIES)
@@ -571,6 +649,7 @@ async def _process_group(app, db, group: list, client):
             log.error("Giving up on %s", primary["link"])
             db.add_posted(primary["link"], primary["title"], source=primary["source"], status="skipped")
             _failures.pop(primary["link"], None)
+        return False
     finally:
         if video:
             cleanup(video["path"])
@@ -585,14 +664,28 @@ def _skip_reason(a: dict):
         why = not_anime(a["title_en"], clean_text(a.get("body_html", "")))
         if why:
             return f"not anime: {why}"
-    if a["kind"] == "preview" and not PREVIEW_POSTS:
-        return "episode preview, PREVIEW_POSTS=false"
+    if a["kind"] == "preview":
+        if not PREVIEW_POSTS:
+            return "episode preview, PREVIEW_POSTS=false"
+        if not _popular(a, PREVIEW_MIN_POPULARITY):
+            return f"episode preview of a smaller show ({a.get('popularity') or 0:,} AniList users < {PREVIEW_MIN_POPULARITY:,})"
+    if a.get("flag") and not _popular(a, EXTRA_MIN_POPULARITY):
+        return f"{a['flag']} of a smaller show ({a.get('popularity') or 0:,} AniList users < {EXTRA_MIN_POPULARITY:,})"
     if a["kind"] == "merch":
         if MERCH_POSTS == "off":
             return "merch, MERCH_POSTS=off"
         if MERCH_POSTS != "on" and (a.get("popularity") or 0) < MERCH_MIN_POPULARITY:
             return f"merch of a smaller show ({a.get('popularity') or 0:,} AniList users < {MERCH_MIN_POPULARITY:,})"
     return None
+
+
+def _popular(a: dict, minimum: int) -> bool:
+    """Enough AniList users, or on PREVIEW_ALLOW (any name the show goes by)."""
+    if (a.get("popularity") or 0) >= minimum:
+        return True
+    allow = {anilist.key(anilist.strip_season(n)) for n in PREVIEW_ALLOW}
+    mine = {anilist.key(anilist.strip_season(n)) for n in (a.get("show_names") or []) + [a.get("show") or ""] if n}
+    return bool(allow & mine)
 
 
 def _today_start() -> int:
@@ -659,10 +752,22 @@ async def broadcast_news_loop(app, db):
                         continue
                     prepared.append(a)
 
-                for group in group_stories(prepared):
+                posted, groups = 0, group_stories(prepared)
+                for i, group in enumerate(groups):
                     if state.paused:  # /pause pressed mid-cycle: leave the rest for after /resume
                         break
-                    await _process_group(app, db, group, client)
+                    if posted >= MAX_POSTS_PER_CYCLE:
+                        # the rest stays unposted (not marked) and comes back next cycle: no bursts after a restart
+                        log.info("MAX_POSTS_PER_CYCLE=%d reached: %d more stories wait for the next check",
+                                 MAX_POSTS_PER_CYCLE, len(groups) - i)
+                        break
+                    if await _process_group(app, db, group, client):
+                        posted += 1
+            except Unauthorized as e:
+                # SESSION_REVOKED / AUTH_KEY_UNREGISTERED: Telegram no longer accepts this bot's login. Nothing is
+                # marked as skipped, so every story is posted once the login works again (new BOT_TOKEN + restart).
+                log.critical("Telegram refuses the bot's login (%s). Nothing was posted or skipped. Create a new "
+                             "BOT_TOKEN with @BotFather if it was revoked, delete the *.session file and restart.", e)
             except asyncio.CancelledError:
                 raise
             except Exception:

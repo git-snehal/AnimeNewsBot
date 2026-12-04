@@ -3,12 +3,12 @@ import logging
 import re
 import time
 from datetime import datetime, timezone
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import feedparser
 import httpx
 
-from config import BLOCKED_WORDS, ENTRIES_PER_FEED, PAGE_PROXY, RSS_FEEDS
+from config import BLOCKED_WORDS, ENTRIES_PER_FEED, FEED_RELAY, PAGE_PROXY, PAGE_RELAY, RSS_FEEDS
 from database.db import norm_title
 from helper.jpnews import classify as jp_classify
 from helper.listpages import parse_list
@@ -82,6 +82,26 @@ async def _curl_get(url: str, timeout: float):
         return await session.get(url, timeout=timeout, allow_redirects=True)
 
 
+_IMAGE_EXT = re.compile(r"\.(?:jpe?g|png|gif|webp|avif)$", re.I)
+_RELAY_REFUSED = re.compile(r"<title>\s*(?:Security check|Just a moment|Attention Required|Access denied)", re.I)
+
+
+async def _via_page_relay(client: httpx.AsyncClient, url: str, timeout: float):
+    """An article page read by r.jina.ai from its own servers, as the page's HTML (og:image, embeds...).
+    None when the relay fails or the site shows it a bot check too (ANN does)."""
+    try:
+        r = await client.get("https://r.jina.ai/" + url, headers={"X-Return-Format": "html", "Accept": "text/html"},
+                             timeout=max(timeout, 30), follow_redirects=True)
+    except Exception as e:
+        log.info("Page relay failed for %s: %s", urlsplit(url).netloc, type(e).__name__)
+        return None
+    if r.status_code != 200 or _RELAY_REFUSED.search(r.text[:3000]):
+        return None
+    # look like the site's own answer to the callers (they read .text and .url)
+    return httpx.Response(200, content=r.content, headers={"content-type": "text/html; charset=utf-8"},
+                          request=httpx.Request("GET", url))
+
+
 async def get_page(client: httpx.AsyncClient, url: str, timeout: float = 15):
     """GET an article page / image. Tries the header profiles, then a Chrome-impersonating client; a site that
     refuses everything is remembered for a few hours so we stop wasting requests (and log lines) on it."""
@@ -116,6 +136,10 @@ async def get_page(client: httpx.AsyncClient, url: str, timeout: float = 15):
         r = await _via_proxy(url, PAGE_PROFILES[1], timeout)
         if r is not None:
             return r
+    if _page_pref.get(host) == "relay" and not _IMAGE_EXT.search(urlsplit(url).path):
+        r = await _via_page_relay(client, url, timeout)
+        if r is not None:
+            return r
 
     order = list(range(len(PAGE_PROFILES)))
     if _page_pref.get(host) in order:
@@ -145,6 +169,13 @@ async def get_page(client: httpx.AsyncClient, url: str, timeout: float = 15):
         if r is not None:
             _page_pref[host] = "proxy"
             log.info("%s only answers through PAGE_PROXY: using the proxy for it from now on", host)
+            return r
+
+    if state_["blocked"] and PAGE_RELAY == "jina" and not _IMAGE_EXT.search(urlsplit(url).path):
+        r = await _via_page_relay(client, url, timeout)
+        if r is not None:
+            _page_pref[host] = "relay"
+            log.info("%s only answers through the page relay (r.jina.ai): using it from now on", host)
             return r
 
     if state_["blocked"]:
@@ -242,6 +273,58 @@ def _published(entry):
     return datetime(*t[:6], tzinfo=timezone.utc) if t else None
 
 
+async def _via_feed_relay(client: httpx.AsyncClient, url: str, count: int = 20):
+    """The feed as Feedly's servers last read it (Feedly's public stream API, no account): a list of entries shaped
+    like feedparser's. Empty when Feedly doesn't know the feed or doesn't answer."""
+    api = ("https://cloud.feedly.com/v3/streams/contents?count=%d&streamId=%s"
+           % (count, quote("feed/" + url, safe="")))
+    r = await client.get(api, headers={"User-Agent": UA_BROWSER, "Accept": "application/json"}, timeout=30)
+    if r.status_code != 200:
+        raise RuntimeError(f"Feedly HTTP {r.status_code}")
+    entries = []
+    for it in (r.json().get("items") or []):
+        link = next((x.get("href") for x in it.get("alternate") or [] if x.get("href")), None) or it.get("originId")
+        if not link or not it.get("title"):
+            continue
+        summary = ((it.get("content") or it.get("summary") or {}).get("content")) or ""
+        published = it.get("published") or it.get("crawled")
+        visual = (it.get("visual") or {}).get("url")
+        entries.append({
+            "title": it["title"],
+            "link": link,
+            "summary": summary,
+            "content": [],
+            "tags": [{"term": k} for k in it.get("keywords") or []],
+            "published_parsed": time.gmtime(published / 1000) if published else None,
+            "media_content": [{"url": visual, "medium": "image"}] if visual and visual.startswith("http") else [],
+        })
+    return entries
+
+
+async def _relay_feed(client: httpx.AsyncClient, name: str, value, attempts: list):
+    """(name, entries) through FEED_RELAY, or None."""
+    if FEED_RELAY != "feedly":
+        return None
+    for url in feed_urls(value):
+        try:
+            entries = await _via_feed_relay(client, url)
+        except Exception as e:
+            attempts.append(f"feedly {type(e).__name__}")
+            continue
+        if not entries:
+            attempts.append("feedly empty")
+            continue
+        if state.feed_pref.get(name) != (url, "relay"):
+            log.info("Feed %s: the site blocks this server, reading it through Feedly instead (%s)", name, url)
+        state.feed_pref[name] = (url, "relay")
+        state.feed_blocked_until.pop(name, None)
+        state.feeds[name] = {"ok": True, "entries": len(entries), "error": "", "url": url + " (via Feedly)",
+                             "profile": "relay", "attempts": attempts + ["feedly 200"],
+                             "at": datetime.now(timezone.utc)}
+        return name, entries
+    return None
+
+
 async def _fetch_list_page(client: httpx.AsyncClient, name: str, value: dict):
     """A site without RSS: its latest-articles page, read with the rules in config.py (helper/listpages.py)."""
     url = feed_urls(value)[0]
@@ -285,6 +368,13 @@ async def _fetch_feed(client: httpx.AsyncClient, name: str, value, force: bool =
         combos.insert(0, pref)
 
     attempts, detail, started = [], None, time.monotonic()
+    if isinstance(pref, tuple) and pref[1] == "relay":
+        # blocked last time and Feedly worked: go straight there. Every 6th check the site itself is tried again.
+        state.relay_checks[name] = state.relay_checks.get(name, 0) + 1
+        if state.relay_checks[name] % 6:
+            got = await _relay_feed(client, name, value, [])
+            if got:
+                return got
     if isinstance(pref, tuple) and pref[1] == "chrome":
         try:   # this feed only answered the Chrome-impersonating client last time: start with it
             r = await _curl_get(pref[0], 45)
@@ -361,8 +451,14 @@ async def _fetch_feed(client: httpx.AsyncClient, name: str, value, force: bool =
                 return name, parsed.entries
         attempts.append("proxy refused")
 
-    if attempts and set(attempts) <= {"403", "proxy refused"}:
-        error = "blocked by the site (HTTP 403" + (", proxy too" if PAGE_PROXY else "") + "), retrying hourly"
+    if attempts and set(attempts) <= {"403", "429", "503", "proxy refused"}:
+        got = await _relay_feed(client, name, value, attempts)
+        if got:
+            return got
+
+    if attempts and set(attempts) <= {"403", "proxy refused"} | {a for a in attempts if a.startswith("feedly")}:
+        error = ("blocked by the site (HTTP 403" + (", proxy too" if PAGE_PROXY else "")
+                 + (", Feedly too" if FEED_RELAY == "feedly" else "") + "), retrying hourly")
         state.feed_blocked_until[name] = time.time() + BLOCKED_RETRY_SECONDS
     elif detail:
         error = detail

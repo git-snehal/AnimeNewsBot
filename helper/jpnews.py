@@ -107,6 +107,8 @@ def classify(title: str):
         return "pv", None
     if _TRAILER.search(t) and not merch:
         return "trailer", None
+    if merch:
+        return "merch", None   # shop / pop-up / goods news that also says 続編 or アニメ化 is still a shop item
     if _ANNOUNCE.search(t):
         return "announce", None
     if _NEW_SEASON.search(t):

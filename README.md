@@ -131,6 +131,15 @@ English episode previews (ORICON's "Episode 10 Story & Preview Stills", Anime Co
 
 Settings: `PREVIEW_POSTS`, `PREVIEW_COLLAGE`, `MERCH_POSTS=off|cap|on` (cap: `MERCH_PER_DAY` a day, only shows with `MERCH_MIN_POPULARITY`+ AniList users). Switch a source off with `DISABLED_FEEDS=` and its name: `PASH! PLUS`, `ABEMA TIMES`, `Animate Times`, `Animage Plus`, `The Television`, `Japan Anime News (ORICON)`, `MyAnimeList News`.
 
+**Fewer, more relevant posts:**
+
+* **One story, one post.** Sites label the same news differently (announcement on one, teaser on another, plain news on a third) and write the show's name differently (*The Isekai Doctor* / *Koudo ni Hattatsu shita Igaku...* / a translated Japanese title). The bot now matches on the show (AniList knows all its names) plus what the headline says (a date, a person, "ends"...), not on the label. Episode previews and merch still only match their own kind, and two different YouTube videos are always two posts.
+* **Episode previews only for popular shows:** `PREVIEW_MIN_POPULARITY` (default 50,000 AniList users) or listed in `PREVIEW_ALLOW`.
+* **YouTube Shorts, short / mini anime, MAD / AMV:** only popular shows (`EXTRA_MIN_POPULARITY`) and at most `EXTRA_PER_DAY` a day. Shop / pop-up / figure news from English sites now counts as merch too.
+* **No bursts:** at most `MAX_POSTS_PER_CYCLE` posts per check; the rest goes out on the next check.
+* **Sites that block the server even through the proxy** (Anime News Network, ORICON): their feeds are read through Feedly (`FEED_RELAY=feedly`), their pages through r.jina.ai (`PAGE_RELAY=jina`). ANN blocks the page reader too, so its posts use the show's AniList picture.
+* **Revoked bot login** (`SESSION_REVOKED` in the logs): nothing is skipped any more. The bot logs a CRITICAL line each check and posts everything once it can log in again (new `BOT_TOKEN` from @BotFather, delete the `.session` file, restart).
+
 **Trailers re-uploaded by another channel** (Japanese channel and Aniplex USA, a subbed re-upload) are posted once: the bot compares the frames YouTube generates for each video. A different trailer of the same show (a second film, a character PV) is always posted.
 
 ## 📺 Netflix worldwide

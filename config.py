@@ -51,6 +51,15 @@ PORTRAIT_IMAGES = _bool("PORTRAIT_IMAGES", True)
 # from the article as one grid picture.
 PREVIEW_POSTS = _bool("PREVIEW_POSTS", True)
 PREVIEW_COLLAGE = _bool("PREVIEW_COLLAGE", True)
+# Only previews of popular shows: at least this many AniList users (Black Clover ~117k, The Apothecary Diaries ~120k,
+# The Ramparts of Ice ~94k, Firefly Wedding ~64k, Blue Box S2 ~56k; Ranma1/2 ~20k, TANK CHAIR ~10k). 0 = all shows.
+PREVIEW_MIN_POPULARITY = int(_env("PREVIEW_MIN_POPULARITY", "50000"))
+# Always posted, whatever their AniList numbers (comma separated, any name AniList knows the show by).
+PREVIEW_ALLOW = [x.strip() for x in _env(
+    "PREVIEW_ALLOW", "Black Clover,Blue Box,Dragon Ball,Firefly Wedding,The Ramparts of Ice,TANK CHAIR,PSYREN").split(",") if x.strip()]
+# YouTube Shorts, short / mini anime and MAD / AMV edits: only popular shows, and only a few a day.
+EXTRA_MIN_POPULARITY = int(_env("EXTRA_MIN_POPULARITY", "50000"))
+EXTRA_PER_DAY = int(_env("EXTRA_PER_DAY", "2"))
 # Merch / collab news (goods, figures, kuji, cafés) from the Japanese sites: off, cap (MERCH_PER_DAY a day, only shows
 # with MERCH_MIN_POPULARITY+ AniList users, so the big shows), or on (all of it, roughly doubles the posts a day).
 MERCH_POSTS = (_env("MERCH_POSTS", "cap") or "cap").strip().lower()
@@ -67,6 +76,9 @@ BLOCKED_WORDS = [w.strip().lower() for w in _env("BLOCKED_WORDS", "puzzles vol,r
 POLL_INTERVAL = int(_env("POLL_INTERVAL", "600"))
 ENTRIES_PER_FEED = 10
 POST_DELAY = 5
+# At most this many posts per check (every POLL_INTERVAL): the rest waits for the next check, so a restart or a busy
+# hour doesn't send 10 posts in two minutes.
+MAX_POSTS_PER_CYCLE = int(_env("MAX_POSTS_PER_CYCLE", "4"))
 MAX_RETRIES = 3
 SEED_ON_FIRST_RUN = _bool("SEED_ON_FIRST_RUN", True)
 
@@ -74,6 +86,12 @@ SEED_ON_FIRST_RUN = _bool("SEED_ON_FIRST_RUN", True)
 # Proxy for sites that block your server (HTTP 403), e.g. Cloudflare WARP in proxy mode: socks5://127.0.0.1:40000
 # Only used after the normal attempts were refused. Empty = off.
 PAGE_PROXY = _env("PAGE_PROXY", "")
+# Feeds that refuse this server even through PAGE_PROXY (Anime News Network, ORICON) are read through a feed reader
+# that fetches them from its own servers: "feedly" (free, no account) or "off".
+FEED_RELAY = (_env("FEED_RELAY", "feedly") or "off").strip().lower()
+# Article pages that refuse this server: read through a reader service ("jina" = r.jina.ai, free) or "off".
+# Some sites (ANN) block that too; those posts then use the show's AniList picture.
+PAGE_RELAY = (_env("PAGE_RELAY", "jina") or "off").strip().lower()
 
 # ---- Trailers (yt-dlp) ----
 DOWNLOAD_TRAILERS = _bool("DOWNLOAD_TRAILERS", True)

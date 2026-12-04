@@ -163,7 +163,15 @@ def detect_kind(title: str, body: str = "", has_video: bool = False):
             if key == "season" and not _SEASON_NEWS.search(title):
                 continue
             return key
+    if _MERCH_EN.search(title):
+        return "merch"   # limited like the Japanese sites' merch (MERCH_POSTS / MERCH_PER_DAY / MERCH_MIN_POPULARITY)
     return None
+
+
+_MERCH_EN = re.compile(
+    r"\bpop-?up\s+(?:shops?|stores?|caf[eé]s?|events?)\b|\bcollab(?:oration)?\s+caf[eé]s?\b|\bmerch(?:andise)?\b"
+    r"|\b(?:scale\s+)?figures?\s+(?:pre-?orders?|revealed|unveiled|announced)\b|\bnendoroids?\b|\bfigma\b"
+    r"|\bichiban\s+kuji\b|\bplush(?:ies)?\b|\bonline\s+lottery\b|\bnow\s+on\s+sale\b|\bmail\s+order\b", re.I)
 
 
 def video_hint(body: str, has_video: bool):
@@ -290,6 +298,7 @@ _MOD_WORDS = {
 # the middle of a name make the YouTube search miss. The franchise name before them is kept as an extra search name.
 _LIVE_ACTION_MID = re.compile(r"\s+live[- ]action(?:\s+(?:drama|series|film|movie|tv\s+series))?(?=\s|$)", re.I)
 _LEAD_STRIP = {"new", "live-action", "exclusive:", "exclusive", "interview:"}
+_FORMAT_LEAD = {"manga", "anime", "webtoon", "novel", "tv", "light", "game"}
 # companies / platforms that are the *subject of the sentence*, not the show
 _NOT_A_SHOW = {
     "crunchyroll", "netflix", "hidive", "hulu", "disney+", "prime video", "amazon", "funimation", "viz", "viz media",
@@ -342,6 +351,12 @@ def _clean_show(tokens: list):
     """Leading 'New' / 'Live-Action', trailing 'Anime Season 2', quotes and mid-name 'Live-Action Drama' removed."""
     while len(tokens) > 1 and tokens[0].lower() in _LEAD_STRIP:
         tokens.pop(0)
+    # MyAnimeList: "Manga 'Sotsugyou Album no Kanojo-tachi' Gets TV Anime", "Light Novel 'X' Gets Anime"
+    quotes = "'\"‘“"
+    if len(tokens) > 2 and [t.lower() for t in tokens[:2]] == ["light", "novel"] and tokens[2][:1] in quotes:
+        tokens = tokens[2:]
+    elif len(tokens) > 1 and tokens[0].lower() in _FORMAT_LEAD and tokens[1][:1] in quotes:
+        tokens = tokens[1:]
     show = _LIVE_ACTION_MID.sub("", " ".join(tokens))
     tokens = show.split()
     while len(tokens) > 1 and _is_modifier(tokens[-1], tokens[-2]):

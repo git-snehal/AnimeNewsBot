@@ -5,7 +5,7 @@ import sqlite3
 import time
 from collections import Counter
 
-from helper.story import kinds_compatible, same_news, same_story
+from helper.story import kinds_compatible, related, same_news, same_story
 
 MEDIA_KINDS = ("trailer", "teaser", "pv")
 
@@ -16,6 +16,16 @@ def norm_title(title: str) -> str:
         # Japanese / Chinese / Korean headline: keep its letters, or every "第10話..." title would become just "10"
         return re.sub(r"[\W_]+", " ", t).strip()
     return re.sub(r"[^a-z0-9]+", " ", t).strip()
+
+
+def story_view(a: dict, video_id: str = None) -> dict:
+    """The fields helper/story.related compares, from a prepared article."""
+    return {
+        "kind": a.get("kind"), "story_tokens": a.get("story_tokens"), "title_tokens": a.get("title_tokens"),
+        "title": a.get("title_en") or a.get("title") or "", "names": a.get("show_names") or [],
+        "text": a.get("match_text") or a.get("title_en") or "", "video_id": video_id,
+        "has_show": bool(a.get("show_names")), "anilist_id": a.get("anilist_id"),
+    }
 
 
 class Database:
@@ -61,6 +71,11 @@ class Database:
             ("sent_as", "TEXT"),                   # video | photo | photo_upload | text
             ("caption", "TEXT"),                   # exact HTML caption that was sent
             ("video_id", "TEXT"),                  # YouTube id of the post's video: another video is another story
+            ("headline", "TEXT"),                  # English headline (what the post was about)
+            ("show_names", "TEXT"),                # every name of the show, '|' separated (AniList + the headline's)
+            ("match_text", "TEXT"),                # headline + start of the article: other outlets' names show up here
+            ("flag", "TEXT"),                      # short | amv: limited per day like merch
+            ("anilist_id", "INTEGER"),             # the show on AniList: two different ids are two shows
         ):
             if name not in cols:
                 self.conn.execute(f"ALTER TABLE articles ADD COLUMN {name} {ddl}")
@@ -119,42 +134,52 @@ class Database:
         return row is not None
 
     def add_posted(self, link: str, title: str, source=None, kind=None, has_video=False, status="posted",
-                   story_tokens=None, message_id=None, sent_as=None, caption=None, title_tokens=None, video_id=None):
+                   story_tokens=None, message_id=None, sent_as=None, caption=None, title_tokens=None, video_id=None,
+                   article: dict = None):
+        """`article`: the prepared article, so later posts from other outlets can be matched against it."""
+        a = article or {}
+        names = "|".join(a.get("show_names") or []) or None
+        text = (a.get("match_text") or "")[:2000] or None
         self.conn.execute(
             "INSERT OR IGNORE INTO articles (link, title_norm, posted_at, source, kind, has_video, status, "
-            "story_tokens, message_id, sent_as, caption, title_tokens, video_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "story_tokens, message_id, sent_as, caption, title_tokens, video_id, headline, show_names, match_text, flag, "
+            "anilist_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (link, norm_title(title), int(time.time()), source, kind, int(bool(has_video)), status,
-             story_tokens, message_id, sent_as, caption, title_tokens, video_id),
+             story_tokens, message_id, sent_as, caption, title_tokens, video_id,
+             a.get("title_en"), names, text, a.get("flag"), a.get("anilist_id")),
         )
         self.conn.commit()
 
+    def flagged_today(self, flag: str, start_ts: int) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM articles WHERE flag = ? AND status = 'posted' AND posted_at >= ?",
+                                 (flag, start_ts)).fetchone()[0]
+
     STORY_WINDOW = 48 * 3600
 
-    def find_story(self, story_tokens: str, kind, title_tokens: str = "", video_id: str = None):
-        """The post (any outlet, last 48h) that covers the same story, or None.
+    _COLS = ("id", "link", "kind", "story_tokens", "title_tokens", "status", "has_video", "message_id",
+             "sent_as", "caption", "video_id", "posted_at", "headline", "show_names", "match_text", "anilist_id")
 
-        News with a type (trailer, season, cast...) matches on show name + type.
-        Plain news (no type) matches on the whole headline, more strictly.
-        Trailers / teasers / PVs: when both sides know their YouTube video and the videos differ, it's a new video
-        of the same show, so a new story (the second film of an anthology, a character PV after the main trailer)."""
-        cutoff = int(time.time()) - self.STORY_WINDOW
-        cols = ("id", "link", "kind", "story_tokens", "title_tokens", "status", "has_video", "message_id",
-                "sent_as", "caption", "video_id")
+    def find_story(self, a: dict, video_id: str = None):
+        """The post (any outlet, last 48h) that covers the same story as article `a`, or None.
+
+        Outlets label one piece of news differently (announcement / teaser / plain news), so the show and what the
+        headline says decide, not the label (helper/story.related). Episode previews and merch only match their own
+        kind. Two different YouTube videos are always two stories."""
+        now = int(time.time())
         rows = self.conn.execute(
-            f"SELECT {', '.join(cols)} FROM articles WHERE status IN ('posted', 'seeded') AND posted_at >= ? "
-            "ORDER BY id DESC", (cutoff,),
+            f"SELECT {', '.join(self._COLS)} FROM articles WHERE status IN ('posted', 'seeded') AND posted_at >= ? "
+            "ORDER BY id DESC", (now - self.STORY_WINDOW,),
         ).fetchall()
-        mine, mine_title = (story_tokens or "").split(), (title_tokens or "").split()
+        mine = story_view(a, video_id)
         for r in rows:
-            row = dict(zip(cols, r))
-            if kind and kind != "news":
-                if (row["story_tokens"] and kinds_compatible(kind, row["kind"])
-                        and same_story(mine, row["story_tokens"].split())):
-                    if (kind in MEDIA_KINDS and video_id and row["video_id"] and video_id != row["video_id"]):
-                        continue  # same show, different video
-                    return row
-            elif row["kind"] in (None, "news") and row["title_tokens"] and same_news(mine_title, row["title_tokens"].split()):
+            row = dict(zip(self._COLS, r))
+            theirs = {
+                "kind": row["kind"], "story_tokens": row["story_tokens"], "title_tokens": row["title_tokens"],
+                "title": row["headline"] or "", "names": (row["show_names"] or "").split("|") if row["show_names"] else [],
+                "text": row["match_text"] or row["headline"] or "", "video_id": row["video_id"],
+                "has_show": bool(row["show_names"]), "anilist_id": row["anilist_id"],
+            }
+            if related(mine, theirs, (now - row["posted_at"]) / 3600):
                 return row
         return None
 
