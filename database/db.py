@@ -199,6 +199,24 @@ class Database:
         return [dict(zip(cols, r)) for r in rows
                 if r[3] and kinds_compatible(kind, r[2]) and same_story(mine, r[3].split())]
 
+    def checkpoint(self):
+        """Write the WAL journal (bot.db-wal) into bot.db, so bot.db alone holds every post. Copying only bot.db
+        while the newest rows were still in bot.db-wal is how a post can come back after a move or an update."""
+        try:
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+
+    def video_post(self, video_id: str, hours: float = 48):
+        """The post of the last `hours` that already carries this YouTube video, or None."""
+        if not video_id:
+            return None
+        cutoff = int(time.time() - hours * 3600)
+        r = self.conn.execute(
+            "SELECT id, link, headline, posted_at FROM articles WHERE status = 'posted' AND video_id = ? AND posted_at >= ? "
+            "ORDER BY id DESC LIMIT 1", (video_id, cutoff)).fetchone()
+        return dict(zip(("id", "link", "headline", "posted_at"), r)) if r else None
+
     def mark_video_added(self, row_id: int, video_id: str = None):
         self.conn.execute("UPDATE articles SET has_video = 1, sent_as = 'video', video_id = COALESCE(?, video_id) "
                           "WHERE id = ?", (video_id, row_id))

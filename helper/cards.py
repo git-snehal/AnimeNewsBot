@@ -219,3 +219,62 @@ def netflix_chart(items: list, heading: str, subheading: str, handle: str, foote
     if footer:
         d.text((W / 2, H - 34), footer, font=_font(22), fill=(130, 130, 140), anchor="mm")
     return _to_jpeg(bg)
+
+
+def _wrap(d, text: str, font, max_w: float, max_lines: int) -> list:
+    words, lines, cur = text.split(), [], ""
+    for w in words:
+        test = (cur + " " + w).strip()
+        if d.textlength(test, font=font) <= max_w or not cur:
+            cur = test
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        while d.textlength(lines[-1] + "…", font=font) > max_w and " " in lines[-1]:
+            lines[-1] = lines[-1].rsplit(" ", 1)[0]
+        lines[-1] += "…"
+    return lines
+
+
+def news_card(title: str, source: str, label: str, handle: str) -> bytes:
+    """A 1280x720 headline card, for stories whose site gives us no picture we can use (ANN and ORICON block this
+    server and their feeds, read through Feedly, carry no images): a picture post instead of a bare text post."""
+    cw, ch = 1280, 720
+    bg = Image.new("RGB", (cw, ch), (14, 14, 20))
+    glow = Image.new("RGB", (cw, ch), (0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse([-350, -420, 700, 380], fill=(120, 86, 8))
+    gd.ellipse([cw - 500, ch - 260, cw + 400, ch + 420], fill=(70, 10, 20))
+    bg = Image.blend(bg, glow.filter(ImageFilter.GaussianBlur(140)), 0.55).convert("RGBA")
+
+    # _corner_handle draws relative to the 1080-wide cards: place it ourselves
+    d = ImageDraw.Draw(bg)
+    hf = _font(30, "Bold")
+    d.polygon([(62, 48), (72, 58), (62, 68), (52, 58)], fill=GOLD)
+    d.text((84, 58), handle, font=hf, fill=WHITE, anchor="lm")
+
+    margin, max_w = 72, cw - 144
+    head = (label or "Anime News").upper()
+    lf = _bebas(46)
+    d.text((margin, 170), head, font=lf, fill=GOLD, anchor="ls")
+    d.rectangle([margin, 186, margin + 90, 192], fill=GOLD)
+
+    title = " ".join((title or "").split())
+    for size, max_lines in ((68, 3), (58, 4), (50, 5)):
+        tf = _font(size, "Bold")
+        lines = _wrap(d, title, tf, max_w, max_lines)
+        if not lines or not lines[-1].endswith("…") or size == 50:
+            break
+    line_h = int(size * 1.22)
+    y = 250
+    for line in lines:
+        d.text((margin, y), line, font=tf, fill=WHITE, anchor="lt")
+        y += line_h
+
+    if source:
+        d.text((margin, ch - 56), source, font=_font(28, "SemiBold"), fill=(185, 185, 195), anchor="ls")
+    return _to_jpeg(bg)

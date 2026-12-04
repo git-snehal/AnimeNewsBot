@@ -32,6 +32,10 @@ _NOISE_SELECTORS = (
 _BODY_SELECTORS = (
     "article", "main", "[role=main]", ".entry-content", ".post-content", ".article-content", ".article-body",
 )
+# Where to look for the trailer embed: the same containers, plus sites that use their own names for the article
+# body (Animate Times: div.news-content, MyAnimeList: div.news-container). Kept apart from _BODY_SELECTORS so the
+# picture choice for those sites stays as it was.
+_VIDEO_BODY_SELECTORS = _BODY_SELECTORS + (".news-content", ".news-container")
 
 
 _BAD_IMG = ("icon", "pixel", "avatar", "emoji", "spacer", "logo", "1x1", "gravatar", "doubleclick", "adsystem",
@@ -126,7 +130,7 @@ def _find_video(soup):
             return url, "json-ld"
 
     scope = None
-    for sel in _BODY_SELECTORS:
+    for sel in _VIDEO_BODY_SELECTORS:
         scope = soup.select_one(sel)
         if scope:
             break

@@ -2,8 +2,10 @@ import asyncio
 import io
 import logging
 import re
+import time
 from collections import defaultdict
 from datetime import datetime, timezone
+from urllib.parse import quote, urlsplit
 
 import httpx
 from PIL import Image
@@ -15,6 +17,7 @@ from config import (
     CHANNEL_ID,
     EXTRA_MIN_POPULARITY,
     EXTRA_PER_DAY,
+    IMAGE_RELAY,
     MAX_POSTS_PER_CYCLE,
     PREVIEW_ALLOW,
     PREVIEW_MIN_POPULARITY,
@@ -35,11 +38,14 @@ from config import (
     RSS_FEEDS,
     SEED_ON_FIRST_RUN,
     SHOW_SOURCE_BUTTON,
+    SIGNATURE,
     SILENT_REGULAR_NEWS,
     YT_SEARCH_FALLBACK,
 )
 from helper import anilist, jpnews
+from helper.cards import news_card
 from helper.downloader import cleanup, download_trailer_verbose, explain, search_trailer
+from helper import fetcher
 from helper.fetcher import fetch_new_articles, get_page
 from helper.formatter import build_post
 from helper.pagevideo import fetch_page_info
@@ -311,9 +317,39 @@ def _keyboard(a: dict):
     return keyboard([("🔗 Source", a["link"])] if SHOW_SOURCE_BUTTON else [])
 
 
+_IMAGE_RELAY_URL = "https://external-content.duckduckgo.com/iu/?u="
+
+
+async def _via_image_relay(client: httpx.AsyncClient, url: str):
+    """The picture through DuckDuckGo's image proxy, for sites that refuse this server and Telegram (ORICON)."""
+    if IMAGE_RELAY != "duckduckgo":
+        return None
+    try:
+        r = await client.get(_IMAGE_RELAY_URL + quote(url, safe=""), timeout=30, follow_redirects=True,
+                             headers={"User-Agent": "Mozilla/5.0"})
+    except Exception as e:
+        log.info("Image relay failed for %s: %s", url[:90], type(e).__name__)
+        return None
+    if r.status_code != 200 or not _is_image(r.content[:16]):
+        return None
+    log.info("Image fetched through the image relay: %s", url[:100])
+    return r
+
+
 async def _image_file(client: httpx.AsyncClient, url: str):
     """Download the image ourselves, for when Telegram can't fetch the URL (hotlink protection, redirects...)."""
-    r = await get_page(client, url, timeout=20)
+    host = urlsplit(url).netloc
+    # a site we already know refuses us: don't knock again (a refusal would also pause its page lookups for an hour)
+    known_blocked = (fetcher._page_pref.get(host) == "relay"
+                     or time.time() < fetcher._blocked_hosts.get(host, 0))
+    r = None if not known_blocked else await _via_image_relay(client, url)
+    if r is None:
+        try:
+            r = await get_page(client, url, timeout=20)
+        except Exception:
+            r = await _via_image_relay(client, url)
+            if r is None:
+                raise
     ctype = r.headers.get("content-type", "").split(";")[0].strip().lower()
     if not ctype.startswith("image/") and _is_image(r.content[:16]):
         ctype = "image/jpeg"   # mislabelled ("binary/octet-stream") but a real picture
@@ -325,7 +361,8 @@ async def _image_file(client: httpx.AsyncClient, url: str):
 
 
 async def _send(app, client, a: dict, text: str, kb, video):
-    """Returns (message, how_it_was_sent). Falls back video -> photo -> photo we upload ourselves -> text."""
+    """Returns (message, how_it_was_sent). Falls back video -> photo -> photo we upload ourselves -> a headline card
+    we draw -> text. The card keeps posts visual when the site gives no usable picture (ANN / ORICON via Feedly)."""
     silent = SILENT_REGULAR_NEWS and not a["is_media"]
     common = dict(chat_id=CHANNEL_ID, parse_mode=ParseMode.HTML, reply_markup=kb, disable_notification=silent)
 
@@ -336,7 +373,7 @@ async def _send(app, client, a: dict, text: str, kb, video):
         attempts.append("photo_upload")     # the preview-stills grid we drew: only exists as bytes
     if a.get("image_url"):
         attempts += ["photo", "photo_upload"]
-    attempts.append("text")
+    attempts += ["card", "text"]
 
     last_error = None
     for mode in attempts:
@@ -362,6 +399,16 @@ async def _send(app, client, a: dict, text: str, kb, video):
                     return await app.send_photo(photo=f, caption=text, **common)
 
                 msg = await flood_safe(_up)
+            elif mode == "card":
+                data = await asyncio.to_thread(news_card, a.get("title_en") or a["title"], a.get("source") or "",
+                                               a.get("label") or "", SIGNATURE)
+
+                async def _card():
+                    f = io.BytesIO(data)
+                    f.name = "news.jpg"
+                    return await app.send_photo(photo=f, caption=text, **common)
+
+                msg = await flood_safe(_card)
             else:
                 msg = await flood_safe(lambda: app.send_message(text=text, disable_web_page_preview=True, **common))
             return msg, mode
@@ -576,6 +623,13 @@ async def _process_group(app, db, group: list, client):
                     article["youtube_url"], article["video_from"] = found["youtube_url"], found.get("video_from")
                     found = article
             if found:
+                earlier = db.video_post(_vid(found))
+                if earlier:
+                    # another outlet's article about the same video (Voltron, Doom Breaker: 3-4 posts of one trailer)
+                    _mark_duplicates(db, group)
+                    log.info("Same video already posted (%s, \"%s\"), skipped: %s", _vid(found),
+                             (earlier["headline"] or "")[:80], first["title_en"])
+                    return False
                 primary = found
                 state.last_youtube_url = primary["youtube_url"]
                 video, err = await download_trailer_verbose(primary["youtube_url"])
@@ -590,6 +644,13 @@ async def _process_group(app, db, group: list, client):
             if (page_video and not want_video and DOWNLOAD_TRAILERS and PAGE_VIDEO_FALLBACK
                     and primary["kind"] != "preview" and not primary.get("youtube_feed")):
                 # the headline isn't about a video, but the article has one in its text (JJK cast interview): attach it
+                earlier = db.video_post(youtube_id(page_video), hours=12)
+                if earlier:
+                    # the video was posted a few hours ago: this is another outlet's take on that same news
+                    _mark_duplicates(db, group)
+                    log.info("Same video already posted (%s, \"%s\"), skipped: %s", youtube_id(page_video),
+                             (earlier["headline"] or "")[:80], primary["title_en"])
+                    return False
                 video, err = await download_trailer_verbose(page_video)
                 if video:
                     primary["youtube_url"] = page_video
@@ -730,6 +791,7 @@ async def broadcast_news_loop(app, db):
         while True:
             state.wake.clear()
             if state.paused:
+                log.info("Posting is paused (/resume to continue): skipping this feed check")
                 await _sleep_or_wake()
                 continue
             try:
@@ -753,6 +815,7 @@ async def broadcast_news_loop(app, db):
                     prepared.append(a)
 
                 posted, groups = 0, group_stories(prepared)
+                log.info("Feed check: %d new articles, %d stories", len(articles), len(groups))
                 for i, group in enumerate(groups):
                     if state.paused:  # /pause pressed mid-cycle: leave the rest for after /resume
                         break
@@ -763,6 +826,8 @@ async def broadcast_news_loop(app, db):
                         break
                     if await _process_group(app, db, group, client):
                         posted += 1
+                log.info("Feed check done: %d posted, next check in %ds", posted, POLL_INTERVAL)
+                db.checkpoint()
             except Unauthorized as e:
                 # SESSION_REVOKED / AUTH_KEY_UNREGISTERED: Telegram no longer accepts this bot's login. Nothing is
                 # marked as skipped, so every story is posted once the login works again (new BOT_TOKEN + restart).

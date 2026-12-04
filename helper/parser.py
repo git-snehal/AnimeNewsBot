@@ -51,8 +51,10 @@ def split_sentences(text: str) -> list:
 
 # --------------------------------------------------------------------------- YouTube
 _YT_RE = re.compile(
-    r"(?:https?:)?//(?:www\.|m\.)?"
+    r"(?:(?:https?:)?//(?:www\.|m\.)?"
     r"(?:youtube\.com/(?:watch\?(?:[^\s\"'<>]*?&)?v=|embed/|shorts/)|youtube-nocookie\.com/embed/|youtu\.be/)"
+    # Anime Corner wraps its embeds in its own player page: /acwp-direct/youtube-iframe-handler.html?yt_embed=ID
+    r"|youtube-iframe-handler\.html\?(?:[^\s\"'<>]*?&)?yt_embed=)"
     r"([\w-]{11})"
 )
 

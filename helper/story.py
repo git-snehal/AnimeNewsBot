@@ -131,6 +131,7 @@ def mentions(names, headline: str, text: str = "") -> bool:
     ('One Piece', 'Shonen Jump') turn up in articles about other shows."""
     head, body = squash(headline), squash((text or "")[:800])
     head_n, body_n = _native(headline), _native((text or "")[:800])
+    head_words = {_romaji(w) for w in re.findall(r"[a-z0-9]+", unicodedata.normalize("NFKD", headline or "").lower())}
     for n in names or ():
         words = [w for w in re.findall(r"[a-z0-9]+", unicodedata.normalize("NFKD", n or "").lower()) if w not in _STOP]
         sq = squash(n)
@@ -140,6 +141,9 @@ def mentions(names, headline: str, text: str = "") -> bool:
                 return True
             continue
         if (len(words) >= 2 or len(sq) >= 8) and sq in head:
+            return True
+        # a one-word name ("Voltron", "Frieren") written as a whole word of the headline: only distinctive ones
+        if len(words) == 1 and len(sq) >= 6 and sq in head_words:
             return True
         if (len(words) >= 3 or len(sq) >= 14) and sq in body:
             return True
